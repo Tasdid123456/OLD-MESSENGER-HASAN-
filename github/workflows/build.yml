@@ -1,0 +1,68 @@
+name: Build HASAN OLD MESSENGER APK
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download App Icon
+        run: |
+          mkdir -p app/src/main/res/mipmap-mdpi \
+                   app/src/main/res/mipmap-hdpi \
+                   app/src/main/res/mipmap-xhdpi \
+                   app/src/main/res/mipmap-xxhdpi \
+                   app/src/main/res/mipmap-xxxhdpi
+
+          ICON_URL="https://myalor-hawa.shop/uploads/1797946527_file_00000000052c8211bb8e5235d6bfcf4d.png"
+          if curl -fSL --retry 3 "$ICON_URL" -o /tmp/app_icon.png; then
+            sudo apt-get update && sudo apt-get install -y imagemagick || true
+            if command -v convert >/dev/null 2>&1; then
+              convert /tmp/app_icon.png -resize 48x48   app/src/main/res/mipmap-mdpi/ic_launcher.png
+              convert /tmp/app_icon.png -resize 72x72   app/src/main/res/mipmap-hdpi/ic_launcher.png
+              convert /tmp/app_icon.png -resize 96x96   app/src/main/res/mipmap-xhdpi/ic_launcher.png
+              convert /tmp/app_icon.png -resize 144x144 app/src/main/res/mipmap-xxhdpi/ic_launcher.png
+              convert /tmp/app_icon.png -resize 192x192 app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+            else
+              cp /tmp/app_icon.png app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+              cp /tmp/app_icon.png app/src/main/res/mipmap-xxhdpi/ic_launcher.png
+              cp /tmp/app_icon.png app/src/main/res/mipmap-xhdpi/ic_launcher.png
+              cp /tmp/app_icon.png app/src/main/res/mipmap-hdpi/ic_launcher.png
+              cp /tmp/app_icon.png app/src/main/res/mipmap-mdpi/ic_launcher.png
+            fi
+            cp app/src/main/res/mipmap-xxxhdpi/ic_launcher.png app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png
+            cp app/src/main/res/mipmap-xxhdpi/ic_launcher.png  app/src/main/res/mipmap-xxhdpi/ic_launcher_round.png
+            cp app/src/main/res/mipmap-xhdpi/ic_launcher.png   app/src/main/res/mipmap-xhdpi/ic_launcher_round.png
+            cp app/src/main/res/mipmap-hdpi/ic_launcher.png    app/src/main/res/mipmap-hdpi/ic_launcher_round.png
+            cp app/src/main/res/mipmap-mdpi/ic_launcher.png    app/src/main/res/mipmap-mdpi/ic_launcher_round.png
+          else
+            echo "Icon download failed, using XML fallback"
+            cp app/src/main/res/drawable/ic_launcher_fallback.xml app/src/main/res/mipmap-xxxhdpi/ic_launcher.xml || true
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HASAN-OLD-MESSENGER-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
