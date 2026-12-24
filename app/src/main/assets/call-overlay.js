@@ -2,7 +2,7 @@
   if (window.__HASAN_CALL_OVERLAY_INIT__) return;
   window.__HASAN_CALL_OVERLAY_INIT__ = true;
 
-  // Mobile responsive viewport enforcement so Desktop-UA Messenger fits Android screen cleanly
+  // 1. Mobile responsive viewport enforcement for Desktop-UA Messenger on Android
   function ensureViewport() {
     let meta = document.querySelector('meta[name="viewport"]');
     if (!meta) {
@@ -10,16 +10,54 @@
       meta.name = 'viewport';
       document.head.appendChild(meta);
     }
-    meta.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no';
+    meta.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover';
   }
   ensureViewport();
 
-  // Persistent avatar cache: normalizedName -> best valid image URL
   const avatarCache = new Map();
+  const removedUntilMap = new Map();
   let overlayActive = false;
   let lastRenderSignature = '';
-  let activeMenuParticipant = null;
+  let speakerOn = true;
+  let renderTimer = null;
   let toastTimer = null;
+
+  function escapeHtml(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function showToast(msg) {
+    const el = document.getElementById('hm-toast');
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.add('hm-show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      el.classList.remove('hm-show');
+    }, 2400);
+  }
+
+  // Keep WebRTC media elements playing smoothly in Android WebView (prevents stuck "Connecting...")
+  function ensureMediaPlaying() {
+    try {
+      const mediaEls = document.querySelectorAll('audio, video');
+      mediaEls.forEach((el) => {
+        if (el.tagName === 'VIDEO' && !el.hasAttribute('playsinline')) {
+          el.playsInline = true;
+          el.setAttribute('playsinline', '');
+          el.setAttribute('webkit-playsinline', '');
+        }
+        if (el.srcObject && el.paused && el.readyState >= 2) {
+          el.play().catch(() => {});
+        }
+      });
+    } catch (e) {}
+  }
 
   function isValidProfileImgUrl(url) {
     if (!url || typeof url !== 'string') return false;
@@ -44,7 +82,33 @@
     );
   }
 
-  // Extract a canonical image identity so the exact same profile picture never appears in two boxes
+  // Pick the highest resolution URL from img srcset without altering signed query params
+  function getHighestResImgUrl(img) {
+    if (!img) return '';
+    let bestUrl = img.currentSrc || img.src || img.getAttribute('data-src') || '';
+    const srcset = img.getAttribute('srcset');
+    if (srcset) {
+      let maxScore = -1;
+      srcset.split(',').forEach((entry) => {
+        const parts = entry.trim().split(/\s+/);
+        const url = parts[0];
+        if (!isValidProfileImgUrl(url)) return;
+        const descriptor = parts[1] || '1x';
+        let score = 1;
+        if (descriptor.endsWith('w')) {
+          score = parseInt(descriptor, 10) || 1;
+        } else if (descriptor.endsWith('x')) {
+          score = (parseFloat(descriptor) || 1) * 1000;
+        }
+        if (score >= maxScore) {
+          maxScore = score;
+          bestUrl = url;
+        }
+      });
+    }
+    return isValidProfileImgUrl(bestUrl) ? bestUrl : '';
+  }
+
   function getAvatarKey(url) {
     if (!url) return '';
     if (url.startsWith('data:image/')) return url.slice(0, 120);
@@ -65,125 +129,82 @@
 
   function normalizeName(raw) {
     if (!raw) return '';
-    let s = raw
+    return raw
       .replace(/\s+/g, ' ')
       .split(',')[0]
       .split('\n')[0]
-      .replace(/^(video of|audio of|call with)\s+/i, '')
-      .replace(/\b(is speaking|is talking|is muted|muted|unmuted|video is off|camera off|pin|unpin|more options|more actions)\b/gi, '')
+      .replace(/\b(is speaking|is talking|is muted|muted|unmuted|video is off|camera off|pin|unpin|more options|actions for)\b/gi, '')
       .replace(/'s\s*(video|camera|audio|screen)$/i, '')
       .trim();
-    return s;
   }
 
   function isGenericName(name) {
     if (!name) return true;
     const lower = name.toLowerCase().trim();
-    return (
-      lower === 'participant' ||
-      lower === 'video' ||
-      lower === 'call' ||
-      lower === 'group' ||
-      lower === 'group call' ||
-      lower === 'group photo' ||
-      lower === 'group icon' ||
-      lower === 'messenger' ||
-      lower === 'connecting...' ||
-      lower === 'calling...' ||
-      lower === 'everyone' ||
+    const blockedExact = [
+      'participant', 'video', 'call', 'group call', 'messenger',
+      'connecting', 'connecting...', 'are you speaking?', 'are you speaking',
+      'calling', 'calling...', 'ringing', 'ringing...', 'waiting', 'waiting...',
+      'joining', 'joining...', 'reconnecting', 'reconnecting...', 'you', 'me',
+      'toggle call grid', 'more options'
+    ];
+    if (blockedExact.includes(lower)) return true;
+    if (
+      lower.includes('connecting') ||
+      lower.includes('are you speaking') ||
       lower.includes('participants') ||
-      lower.includes('people in call') ||
+      lower.includes('waiting for') ||
+      lower.includes('call controls') ||
       lower.length < 2
-    );
+    ) {
+      return true;
+    }
+    return false;
   }
 
   function extractBgUrl(el) {
     if (!el) return '';
-    const bg = getComputedStyle(el).backgroundImage;
+    const inlineBg = el.style && el.style.backgroundImage ? el.style.backgroundImage : '';
+    const bg = inlineBg || getComputedStyle(el).backgroundImage;
     if (!bg || bg === 'none') return '';
     const match = bg.match(/url\(["']?(.*?)["']?\)/);
     return match ? match[1] : '';
   }
 
-  // Detect group/thread names & group profile photos so they NEVER appear in participant call boxes
-  function getExcludedGroupContext() {
-    const excludedNames = new Set();
-    const excludedAvatarKeys = new Set();
-
-    const docTitle = (document.title || '')
-      .replace(/^\(\d+\)\s*/, '')
-      .replace(/\s*\|\s*(Messenger|Facebook).*$/i, '')
-      .trim();
-    const cleanDocTitle = normalizeName(docTitle);
-    if (cleanDocTitle && !isGenericName(cleanDocTitle)) {
-      excludedNames.add(cleanDocTitle.toLowerCase());
+  function saveAvatarToCache(rawName, url, scoreHint) {
+    const cleanName = normalizeName(rawName);
+    if (!cleanName || isGenericName(cleanName) || cleanName.length >= 80) return;
+    if (!isValidProfileImgUrl(url)) return;
+    const prev = avatarCache.get(cleanName);
+    if (!prev || scoreHint >= 100 || url.length > prev.length) {
+      avatarCache.set(cleanName, url);
     }
-
-    const headingEls = document.querySelectorAll(
-      '[role="main"] h1, [role="main"] h2, [role="dialog"] h1, [role="dialog"] h2, header h1, header h2, [role="banner"] h1, [role="banner"] h2'
-    );
-    headingEls.forEach((h) => {
-      if (h.closest('#hm-call-overlay')) return;
-      const t = normalizeName(h.innerText || '');
-      if (t && !isGenericName(t) && t.length < 90) {
-        excludedNames.add(t.toLowerCase());
-      }
-    });
-
-    const headerContainers = document.querySelectorAll(
-      'header, [role="banner"], [aria-label*="conversation" i], [aria-label*="thread" i], [aria-label*="group" i], [data-testid*="thread" i]'
-    );
-    headerContainers.forEach((hc) => {
-      if (hc.closest('#hm-call-overlay')) return;
-      hc.querySelectorAll('img').forEach((im) => {
-        const src = im.currentSrc || im.src || '';
-        if (isValidProfileImgUrl(src)) {
-          excludedAvatarKeys.add(getAvatarKey(src));
-        }
-        const alt = normalizeName(im.alt || '');
-        if (alt && !isGenericName(alt) && hc.matches('header, [role="banner"], [aria-label*="conversation" i], [aria-label*="thread" i]')) {
-          excludedNames.add(alt.toLowerCase());
-        }
-      });
-      hc.querySelectorAll('svg image').forEach((si) => {
-        const href = si.getAttribute('xlink:href') || si.getAttribute('href') || '';
-        if (isValidProfileImgUrl(href)) {
-          excludedAvatarKeys.add(getAvatarKey(href));
-        }
-      });
-    });
-
-    document.querySelectorAll('img').forEach((im) => {
-      if (im.closest('#hm-call-overlay')) return;
-      const src = im.currentSrc || im.src || '';
-      if (!isValidProfileImgUrl(src)) return;
-      const alt = normalizeName(im.alt || '');
-      const lowerAlt = (im.alt || '').toLowerCase();
-      if (
-        lowerAlt.includes('group photo') ||
-        lowerAlt.includes('group icon') ||
-        lowerAlt.includes('group picture') ||
-        (alt && excludedNames.has(alt.toLowerCase()))
-      ) {
-        excludedAvatarKeys.add(getAvatarKey(src));
-      }
-    });
-
-    return { excludedNames, excludedAvatarKeys };
   }
 
-  // Continuously harvest real profile pictures from Messenger DOM before & during calls
-  function harvestAvatars() {
-    const { excludedNames, excludedAvatarKeys } = getExcludedGroupContext();
+  function lookupCachedAvatar(cleanName) {
+    if (!cleanName || isGenericName(cleanName)) return '';
+    if (avatarCache.has(cleanName)) return avatarCache.get(cleanName);
+    const targetLower = cleanName.toLowerCase();
+    for (const [k, v] of avatarCache.entries()) {
+      if (k.toLowerCase() === targetLower) return v;
+    }
+    // Partial unique match (e.g. "Hasan" vs "Hasan Ali")
+    const matches = [];
+    for (const [k, v] of avatarCache.entries()) {
+      const kl = k.toLowerCase();
+      if (kl.startsWith(targetLower + ' ') || targetLower.startsWith(kl + ' ')) {
+        matches.push(v);
+      }
+    }
+    return matches.length === 1 ? matches[0] : '';
+  }
 
+  function harvestAvatars() {
     const imgs = document.querySelectorAll('img');
     imgs.forEach((img) => {
-      if (img.closest('#hm-call-overlay')) return;
-      if (img.closest('header, [role="banner"], [aria-label*="conversation" i], [aria-label*="thread" i]')) return;
-
-      const src = img.currentSrc || img.src || '';
-      if (!isValidProfileImgUrl(src)) return;
-      if (excludedAvatarKeys.has(getAvatarKey(src))) return;
+      if (img.closest('#hm-call-overlay') || img.closest('#hm-top-dots-btn')) return;
+      const src = getHighestResImgUrl(img);
+      if (!src) return;
       if (img.naturalWidth > 0 && img.naturalWidth < 28) return;
 
       const label =
@@ -191,43 +212,32 @@
         (img.getAttribute('aria-label') || '').trim() ||
         (img.closest('[aria-label]')?.getAttribute('aria-label') || '').trim();
 
-      const cleanName = normalizeName(label);
-      if (
-        cleanName &&
-        !isGenericName(cleanName) &&
-        !excludedNames.has(cleanName.toLowerCase()) &&
-        cleanName.length < 80
-      ) {
-        const prev = avatarCache.get(cleanName);
-        if (!prev || img.naturalWidth >= 100) {
-          avatarCache.set(cleanName, src);
-        }
-      }
+      saveAvatarToCache(label, src, img.naturalWidth || 60);
     });
 
     const svgImgs = document.querySelectorAll('svg image');
     svgImgs.forEach((svgImg) => {
       if (svgImg.closest('#hm-call-overlay')) return;
-      if (svgImg.closest('header, [role="banner"], [aria-label*="conversation" i], [aria-label*="thread" i]')) return;
-
       const href = svgImg.getAttribute('xlink:href') || svgImg.getAttribute('href') || '';
       if (!isValidProfileImgUrl(href)) return;
-      if (excludedAvatarKeys.has(getAvatarKey(href))) return;
-
       const aria = (svgImg.closest('[aria-label]')?.getAttribute('aria-label') || '').trim();
-      const cleanName = normalizeName(aria);
-      if (
-        cleanName &&
-        !isGenericName(cleanName) &&
-        !excludedNames.has(cleanName.toLowerCase()) &&
-        !avatarCache.has(cleanName)
-      ) {
-        avatarCache.set(cleanName, href);
-      }
+      saveAvatarToCache(aria, href, 80);
+    });
+
+    // Also harvest inline background-image avatars from Messenger rows/tiles
+    document.querySelectorAll('[style*="background-image"]').forEach((el) => {
+      if (el.closest('#hm-call-overlay') || el.closest('#hm-top-dots-btn')) return;
+      const bgUrl = extractBgUrl(el);
+      if (!isValidProfileImgUrl(bgUrl)) return;
+      const aria = (
+        (el.getAttribute('aria-label') || '') ||
+        (el.closest('[aria-label]')?.getAttribute('aria-label') || '')
+      ).trim();
+      saveAvatarToCache(aria, bgUrl, 80);
     });
   }
 
-  function injectStylesAndFilters() {
+  function injectStyles() {
     if (document.getElementById('hm-call-styles')) return;
 
     const style = document.createElement('style');
@@ -237,18 +247,18 @@
         position: fixed;
         top: 12px;
         right: 12px;
-        width: 40px;
-        height: 40px;
+        width: 42px;
+        height: 42px;
         border-radius: 50%;
-        background: rgba(90, 92, 98, 0.55);
-        border: none;
+        background: rgba(70, 74, 82, 0.78);
+        border: 1px solid rgba(255, 255, 255, 0.18);
         color: #ffffff;
         display: none;
         align-items: center;
         justify-content: center;
         z-index: 2147483647;
         cursor: pointer;
-        backdrop-filter: blur(8px);
+        box-shadow: 0 3px 12px rgba(0, 0, 0, 0.55);
         -webkit-tap-highlight-color: transparent;
       }
       #hm-top-dots-btn::after {
@@ -256,336 +266,363 @@
         position: absolute;
         top: 2px;
         right: 2px;
-        width: 9px;
-        height: 9px;
+        width: 10px;
+        height: 10px;
         border-radius: 50%;
         background: #28c76f;
-        border: 1.5px solid #000000;
+        border: 2px solid #000000;
       }
       #hm-top-dots-btn.hm-active {
-        background: rgba(130, 134, 142, 0.72);
+        background: #28c76f;
+        color: #000000;
       }
 
+      /* Fullscreen flex column so header, grid, and bottom controls NEVER overlap */
       #hm-call-overlay {
         position: fixed;
         inset: 0;
-        background: #000000;
+        width: 100vw;
+        height: 100vh;
+        height: 100dvh;
+        background: #07090d;
         z-index: 2147483640;
         display: none;
         flex-direction: column;
+        overflow: hidden;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        -webkit-font-smoothing: antialiased;
       }
 
       #hm-top-header {
-        position: fixed;
-        top: 0;
-        left: 0;
-        right: 64px;
-        padding: 14px 14px 22px 14px;
-        background: linear-gradient(to bottom, rgba(0,0,0,0.75) 0%, rgba(0,0,0,0.35) 60%, rgba(0,0,0,0) 100%);
-        z-index: 2147483644;
-        pointer-events: none;
+        position: relative;
+        flex: 0 0 auto;
+        height: 60px;
+        padding: 10px 64px 10px 12px;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        background: #0b0e14;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+        box-sizing: border-box;
+        z-index: 5;
+      }
+
+      #hm-back-btn {
+        width: 36px;
+        height: 36px;
+        border-radius: 50%;
+        border: none;
+        background: rgba(255, 255, 255, 0.12);
+        color: #ffffff;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        cursor: pointer;
+        -webkit-tap-highlight-color: transparent;
+      }
+
+      #hm-header-text {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
       }
       #hm-header-title {
         color: #ffffff;
         font-size: 16px;
         font-weight: 700;
-        line-height: 1.25;
-        text-shadow: 0 1px 4px rgba(0,0,0,0.85);
-      }
-      #hm-header-sub {
-        color: rgba(255, 255, 255, 0.88);
-        font-size: 13px;
-        font-weight: 400;
-        margin-top: 2px;
-        text-shadow: 0 1px 4px rgba(0,0,0,0.85);
-      }
-
-      #hm-grid {
-        flex: 1;
-        width: 100%;
-        box-sizing: border-box;
-        padding: 8px 6px 140px 6px;
-        display: grid;
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 6px;
-        align-content: start;
-        overflow-y: auto;
-        -webkit-overflow-scrolling: touch;
-      }
-
-      .hm-tile {
-        position: relative;
-        width: 100%;
-        aspect-ratio: 1 / 1.15;
-        border-radius: 16px;
-        overflow: hidden;
-        background: #14161c;
-        box-sizing: border-box;
-      }
-      .hm-tile.hm-speaking {
-        box-shadow: inset 0 0 0 2px #28c76f;
-      }
-
-      .hm-tile-bg {
-        position: absolute;
-        inset: -4px;
-        width: calc(100% + 8px);
-        height: calc(100% + 8px);
-        background-size: cover;
-        background-position: center center;
-        background-repeat: no-repeat;
-        filter: blur(1.5px) brightness(0.76) saturate(1.06);
-        transform: scale(1.03);
-      }
-
-      .hm-tile-scrim {
-        position: absolute;
-        inset: 0;
-        background: linear-gradient(
-          to bottom,
-          rgba(0,0,0,0.08) 0%,
-          rgba(0,0,0,0.12) 55%,
-          rgba(0,0,0,0.62) 100%
-        );
-      }
-
-      .hm-avatar-wrap {
-        position: absolute;
-        top: 50%;
-        left: 50%;
-        transform: translate(-50%, -50%);
-        width: 34%;
-        aspect-ratio: 1 / 1;
-        border-radius: 50%;
-        padding: 2.5px;
-        background: #28c76f;
-        box-shadow: 0 3px 12px rgba(0, 0, 0, 0.65);
-        z-index: 2;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        box-sizing: border-box;
-      }
-
-      .hm-avatar-circle {
-        width: 100%;
-        height: 100%;
-        border-radius: 50%;
-        background-color: #20242d;
-        background-size: cover;
-        background-position: center center;
-        background-repeat: no-repeat;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        color: #ffffff;
-        font-size: 20px;
-        font-weight: 700;
-        overflow: hidden;
-      }
-
-      .hm-tile-name {
-        position: absolute;
-        left: 10px;
-        right: 40px;
-        bottom: 9px;
-        color: #ffffff;
-        font-size: 12.5px;
-        font-weight: 600;
-        line-height: 1.25;
+        line-height: 1.2;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
-        text-shadow: 0 1px 4px rgba(0, 0, 0, 0.95);
-        z-index: 3;
-        pointer-events: none;
+      }
+      #hm-header-sub {
+        color: #28c76f;
+        font-size: 12px;
+        font-weight: 600;
+        margin-top: 2px;
       }
 
-      .hm-tile-dots {
+      #hm-grid {
+        flex: 1 1 auto;
+        min-height: 0;
+        width: 100%;
+        box-sizing: border-box;
+        padding: 10px;
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        grid-auto-rows: max-content;
+        gap: 10px;
+        align-content: start;
+        overflow-y: auto;
+        overflow-x: hidden;
+        overscroll-behavior: contain;
+        -webkit-overflow-scrolling: touch;
+        touch-action: pan-y;
+      }
+      @media (min-width: 600px) {
+        #hm-grid {
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+        }
+      }
+      @media (min-width: 900px) {
+        #hm-grid {
+          grid-template-columns: repeat(4, minmax(0, 1fr));
+        }
+      }
+
+      #hm-empty-state {
+        grid-column: 1 / -1;
+        text-align: center;
+        color: rgba(255, 255, 255, 0.68);
+        font-size: 14px;
+        padding: 48px 16px;
+      }
+
+      /* Unbreakable card sizing across all Android WebViews (zero collapse, zero overlap) */
+      .hm-tile {
+        position: relative;
+        width: 100%;
+        height: 0;
+        padding-bottom: 118%;
+        border-radius: 16px;
+        overflow: hidden;
+        background: linear-gradient(155deg, #1d2331 0%, #10141d 100%);
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        box-shadow: 0 6px 16px rgba(0, 0, 0, 0.48);
+        box-sizing: border-box;
+        isolation: isolate;
+      }
+      .hm-tile.hm-speaking {
+        border: 2px solid #28c76f;
+        box-shadow: 0 0 0 1px rgba(40, 199, 111, 0.35), 0 8px 20px rgba(0, 0, 0, 0.55);
+      }
+
+      /* 100% reliable crisp background image layer */
+      .hm-tile-bg {
         position: absolute;
+        inset: 0;
+        z-index: 0;
+        overflow: hidden;
+        pointer-events: none;
+        background-size: cover;
+        background-position: center;
+      }
+      .hm-tile-bg-img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        object-position: center;
+        display: block;
+        filter: brightness(0.68) contrast(1.06) saturate(1.08);
+        image-rendering: -webkit-optimize-contrast;
+        image-rendering: high-quality;
+      }
+      .hm-tile-scrim {
+        position: absolute;
+        inset: 0;
+        z-index: 1;
+        pointer-events: none;
+        background: linear-gradient(to bottom, rgba(0,0,0,0.16) 0%, rgba(0,0,0,0.28) 55%, rgba(0,0,0,0.78) 100%);
+      }
+
+      .hm-tile-inner {
+        position: absolute;
+        inset: 0;
+        z-index: 2;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 10px 8px 42px 8px;
+        box-sizing: border-box;
+      }
+
+      /* Perfect 1:1 circle box on every screen resolution */
+      .hm-avatar-box {
+        width: 48%;
+        max-width: 86px;
+        min-width: 54px;
+        margin: 0 auto;
+        flex-shrink: 0;
+      }
+      .hm-avatar-wrap {
+        position: relative;
+        width: 100%;
+        padding-top: 100%;
+        border-radius: 50%;
+        background: linear-gradient(135deg, #28c76f, #1fa358);
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.72);
+      }
+      .hm-avatar-circle {
+        position: absolute;
+        inset: 3px;
+        border-radius: 50%;
+        background-color: #1c212e;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: #ffffff;
+        font-size: 24px;
+        font-weight: 700;
+        overflow: hidden;
+      }
+      .hm-avatar-img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        display: block;
+        image-rendering: -webkit-optimize-contrast;
+        image-rendering: high-quality;
+      }
+
+      .hm-tile-footer {
+        position: absolute;
+        left: 8px;
         right: 8px;
         bottom: 8px;
+        height: 28px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        z-index: 3;
+      }
+
+      .hm-tile-name {
+        flex: 1;
+        min-width: 0;
+        color: #ffffff;
+        font-size: 12px;
+        font-weight: 600;
+        line-height: 1.25;
+        background: rgba(0, 0, 0, 0.62);
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        padding: 4px 8px;
+        border-radius: 10px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        text-align: center;
+      }
+
+      .hm-tile-dots-btn {
         width: 28px;
-        height: 22px;
-        border-radius: 12px;
-        border: none;
-        background: rgba(0, 0, 0, 0.36);
+        height: 28px;
+        border-radius: 10px;
+        border: 1px solid rgba(255, 255, 255, 0.18);
+        background: rgba(0, 0, 0, 0.58);
         color: #ffffff;
         display: flex;
         align-items: center;
         justify-content: center;
-        z-index: 4;
+        flex-shrink: 0;
         cursor: pointer;
         padding: 0;
         -webkit-tap-highlight-color: transparent;
       }
-      .hm-tile-dots:active {
-        background: rgba(255, 255, 255, 0.25);
-        transform: scale(0.95);
+      .hm-tile-dots-btn:active {
+        background: #ea2626;
+        border-color: #ea2626;
       }
 
       .hm-muted-badge {
         position: absolute;
         top: 8px;
         right: 8px;
-        width: 24px;
-        height: 24px;
+        width: 26px;
+        height: 26px;
         border-radius: 50%;
-        background: rgba(0, 0, 0, 0.62);
+        background: rgba(234, 38, 38, 0.92);
         color: #ffffff;
         display: flex;
         align-items: center;
         justify-content: center;
-        font-size: 12px;
         z-index: 3;
+        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
       }
 
       #hm-controls {
-        position: fixed;
-        bottom: 14px;
-        left: 50%;
-        transform: translateX(-50%);
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        gap: 12px;
-        z-index: 2147483645;
-      }
-
-      .hm-ctrl-row {
+        position: relative;
+        flex: 0 0 auto;
+        padding: 12px 14px 18px 14px;
+        background: #0b0e14;
+        border-top: 1px solid rgba(255, 255, 255, 0.08);
         display: flex;
         align-items: center;
-        gap: 28px;
+        justify-content: center;
+        gap: 18px;
+        z-index: 5;
       }
 
       .hm-ctrl-btn {
         width: 50px;
         height: 50px;
         border-radius: 50%;
-        border: none;
-        background: #ffffff;
-        color: #111111;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        background: #232834;
+        color: #ffffff;
         display: flex;
         align-items: center;
         justify-content: center;
         cursor: pointer;
-        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.55);
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
         -webkit-tap-highlight-color: transparent;
+      }
+      .hm-ctrl-btn.hm-btn-on {
+        background: #ffffff;
+        color: #111111;
+      }
+      .hm-ctrl-btn.hm-btn-off {
+        background: #232834;
+        color: #ffffff;
       }
       .hm-ctrl-btn.hm-end {
         width: 54px;
         height: 54px;
         background: #ea2626;
-        color: #ffffff;
-      }
-
-      #hm-action-backdrop {
-        position: fixed;
-        inset: 0;
-        background: rgba(0, 0, 0, 0.65);
-        z-index: 2147483646;
-        display: none;
-        align-items: flex-end;
-        justify-content: center;
-        padding: 12px;
-        box-sizing: border-box;
-      }
-      #hm-action-sheet {
-        width: 100%;
-        max-width: 420px;
-        background: #1c1e24;
-        border-radius: 18px;
-        padding: 16px;
-        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.75);
-        color: #ffffff;
-        box-sizing: border-box;
-      }
-      .hm-sheet-header {
-        display: flex;
-        align-items: center;
-        gap: 12px;
-        padding-bottom: 14px;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-        margin-bottom: 12px;
-      }
-      .hm-sheet-avatar {
-        width: 42px;
-        height: 42px;
-        border-radius: 50%;
-        background-color: #2b2f3a;
-        background-size: cover;
-        background-position: center;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        font-weight: 700;
-        font-size: 16px;
-        color: #ffffff;
-        flex-shrink: 0;
-      }
-      .hm-sheet-name {
-        font-size: 15px;
-        font-weight: 700;
-        color: #ffffff;
-      }
-      .hm-sheet-sub {
-        font-size: 12px;
-        color: rgba(255, 255, 255, 0.62);
-        margin-top: 2px;
-      }
-      .hm-sheet-btn {
-        width: 100%;
-        padding: 13px 14px;
-        border-radius: 12px;
-        border: none;
-        font-size: 14px;
-        font-weight: 600;
-        cursor: pointer;
-        margin-top: 8px;
-        text-align: center;
-        -webkit-tap-highlight-color: transparent;
-      }
-      .hm-sheet-btn.hm-remove {
-        background: #ea2626;
-        color: #ffffff;
-      }
-      .hm-sheet-btn.hm-cancel {
-        background: #2c2f38;
+        border-color: #ea2626;
         color: #ffffff;
       }
 
       #hm-toast {
         position: fixed;
-        top: 64px;
+        top: 66px;
         left: 50%;
-        transform: translateX(-50%);
-        background: rgba(30, 32, 38, 0.94);
+        transform: translateX(-50%) translateY(-10px);
+        background: rgba(24, 28, 36, 0.96);
         color: #ffffff;
-        padding: 9px 16px;
+        border: 1px solid rgba(255, 255, 255, 0.18);
+        padding: 8px 14px;
         border-radius: 20px;
-        font-size: 13px;
+        font-size: 12.5px;
         font-weight: 500;
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 0.2s ease, transform 0.2s ease;
         z-index: 2147483647;
-        display: none;
-        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.6);
-        max-width: 85vw;
-        text-align: center;
+        white-space: nowrap;
+        max-width: 88vw;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      #hm-toast.hm-show {
+        opacity: 1;
+        transform: translateX(-50%) translateY(0);
       }
     `;
     document.head.appendChild(style);
   }
 
-  function showToast(msg) {
-    const toast = document.getElementById('hm-toast');
-    if (!toast) return;
-    toast.textContent = msg;
-    toast.style.display = 'block';
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
-      toast.style.display = 'none';
-    }, 2800);
-  }
+  const ICONS = {
+    camOn: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"></polygon><rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect></svg>`,
+    camOff: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 16v1a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2m5.66 0H14a2 2 0 0 1 2 2v3.34l1 1L23 7v10"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>`,
+    micOn: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><line x1="12" y1="19" x2="12" y2="23"></line><line x1="8" y1="23" x2="16" y2="23"></line></svg>`,
+    micOff: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="1" y1="1" x2="23" y2="23"></line><path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6"></path><path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23"></path><line x1="12" y1="19" x2="12" y2="23"></line><line x1="8" y1="23" x2="16" y2="23"></line></svg>`,
+    speakerOn: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>`,
+    speakerOff: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><line x1="23" y1="9" x2="17" y2="15"></line><line x1="17" y1="9" x2="23" y2="15"></line></svg>`,
+    endCall: `<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.28-.7.28-.28 0-.53-.11-.71-.29L.29 13.08a.996.996 0 0 1 0-1.41C2.98 8.99 7.26 7 12 7s9.02 1.99 11.71 4.67c.39.39.39 1.02 0 1.41l-2.48 2.48c-.18.18-.43.29-.71.29-.27 0-.52-.11-.7-.28-.79-.74-1.69-1.36-2.67-1.85-.33-.16-.56-.5-.56-.9v-3.1C15.15 9.25 13.6 9 12 9z"/></svg>`
+  };
 
   function createOverlayElements() {
     if (document.getElementById('hm-top-dots-btn')) return;
@@ -603,6 +640,7 @@
     btn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
+      ensureMediaPlaying();
       toggleOverlay(!overlayActive);
     });
     document.body.appendChild(btn);
@@ -611,106 +649,93 @@
     overlay.id = 'hm-call-overlay';
     overlay.innerHTML = `
       <div id="hm-top-header">
-        <div id="hm-header-title">Group call</div>
-        <div id="hm-header-sub"></div>
-      </div>
-      <div id="hm-grid"></div>
-      <div id="hm-controls">
-        <div class="hm-ctrl-row">
-          <button class="hm-ctrl-btn" id="hm-btn-cam" title="Camera">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M16 16v1a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2m5.66 0H14a2 2 0 0 1 2 2v3.34l1 1L23 7v10"></path>
-              <line x1="1" y1="1" x2="23" y2="23"></line>
-            </svg>
-          </button>
-          <button class="hm-ctrl-btn" id="hm-btn-mic" title="Microphone">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <line x1="1" y1="1" x2="23" y2="23"></line>
-              <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6"></path>
-              <path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23"></path>
-              <line x1="12" y1="19" x2="12" y2="23"></line>
-              <line x1="8" y1="23" x2="16" y2="23"></line>
-            </svg>
-          </button>
-        </div>
-        <button class="hm-ctrl-btn hm-end" id="hm-btn-end" title="End Call">
-          <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
-            <path d="M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.28-.7.28-.28 0-.53-.11-.71-.29L.29 13.08a.996.996 0 0 1 0-1.41C2.98 8.99 7.26 7 12 7s9.02 1.99 11.71 4.67c.39.39.39 1.02 0 1.41l-2.48 2.48c-.18.18-.43.29-.71.29-.27 0-.52-.11-.7-.28-.79-.74-1.69-1.36-2.67-1.85-.33-.16-.56-.5-.56-.9v-3.1C15.15 9.25 13.6 9 12 9z"/>
+        <button id="hm-back-btn" aria-label="Back">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="15 18 9 12 15 6"></polyline>
           </svg>
         </button>
-      </div>
-      <div id="hm-action-backdrop">
-        <div id="hm-action-sheet">
-          <div class="hm-sheet-header">
-            <div class="hm-sheet-avatar" id="hm-sheet-avatar"></div>
-            <div>
-              <div class="hm-sheet-name" id="hm-sheet-name">Participant</div>
-              <div class="hm-sheet-sub">Call participant options</div>
-            </div>
-          </div>
-          <button class="hm-sheet-btn hm-remove" id="hm-sheet-remove-btn">Remove from call</button>
-          <button class="hm-sheet-btn hm-cancel" id="hm-sheet-cancel-btn">Cancel</button>
+        <div id="hm-header-text">
+          <div id="hm-header-title">Group Call Members</div>
+          <div id="hm-header-sub">0 active in call</div>
         </div>
       </div>
       <div id="hm-toast"></div>
+      <div id="hm-grid"></div>
+      <div id="hm-controls">
+        <button class="hm-ctrl-btn hm-btn-off" id="hm-btn-cam" title="Camera">${ICONS.camOff}</button>
+        <button class="hm-ctrl-btn hm-btn-off" id="hm-btn-mic" title="Microphone">${ICONS.micOn}</button>
+        <button class="hm-ctrl-btn hm-btn-on" id="hm-btn-speaker" title="Speaker">${ICONS.speakerOn}</button>
+        <button class="hm-ctrl-btn hm-end" id="hm-btn-end" title="End Call">${ICONS.endCall}</button>
+      </div>
     `;
     document.body.appendChild(overlay);
 
-    document.getElementById('hm-btn-cam').addEventListener('click', () => clickRealButton(['camera', 'video']));
-    document.getElementById('hm-btn-mic').addEventListener('click', () => clickRealButton(['mute', 'unmute', 'microphone', 'audio']));
-    document.getElementById('hm-btn-end').addEventListener('click', () => {
-      clickRealButton(['leave', 'end call', 'hang up', 'decline']);
+    document.getElementById('hm-back-btn').addEventListener('click', (e) => {
+      e.preventDefault();
       toggleOverlay(false);
     });
 
-    document.getElementById('hm-action-backdrop').addEventListener('click', (e) => {
-      if (e.target.id === 'hm-action-backdrop') closeActionSheet();
+    document.getElementById('hm-btn-cam').addEventListener('click', () => {
+      ensureMediaPlaying();
+      const clicked = clickRealButton(['turn on camera', 'turn off camera', 'camera', 'video'], ['screen', 'participant']);
+      showToast(clicked ? 'Camera toggled' : 'Camera button not found');
+      setTimeout(syncControlStates, 180);
     });
-    document.getElementById('hm-sheet-cancel-btn').addEventListener('click', closeActionSheet);
-    document.getElementById('hm-sheet-remove-btn').addEventListener('click', () => {
-      const target = activeMenuParticipant;
-      closeActionSheet();
-      if (target) removeParticipantFromCall(target);
+
+    document.getElementById('hm-btn-mic').addEventListener('click', () => {
+      ensureMediaPlaying();
+      const clicked = clickRealButton(['mute microphone', 'unmute microphone', 'mute', 'unmute', 'microphone'], ['speaker', 'is muted', 'participant']);
+      showToast(clicked ? 'Microphone toggled' : 'Mic button not found');
+      setTimeout(syncControlStates, 180);
+    });
+
+    document.getElementById('hm-btn-speaker').addEventListener('click', () => {
+      speakerOn = !speakerOn;
+      const clickedReal = clickRealButton(['speaker', 'audio output', 'sound', 'volume', 'earpiece'], ['microphone', 'mic', 'mute mic']);
+      try {
+        if (window.Android && typeof window.Android.setSpeakerphoneOn === 'function') {
+          window.Android.setSpeakerphoneOn(speakerOn);
+        }
+      } catch (e) {}
+      if (!clickedReal) {
+        document.querySelectorAll('audio, video').forEach((m) => {
+          if (m.srcObject || m.src) {
+            m.muted = !speakerOn;
+            if (speakerOn) {
+              m.volume = 1.0;
+              m.play().catch(() => {});
+            }
+          }
+        });
+      }
+      syncControlStates();
+      showToast(speakerOn ? 'Speaker On' : 'Speaker Muted');
+    });
+
+    document.getElementById('hm-btn-end').addEventListener('click', () => {
+      clickRealButton(['leave call', 'end call', 'hang up', 'leave', 'decline'], ['participant']);
+      toggleOverlay(false);
     });
   }
 
-  function openActionSheet(participant) {
-    activeMenuParticipant = participant;
-    const backdrop = document.getElementById('hm-action-backdrop');
-    const avatarEl = document.getElementById('hm-sheet-avatar');
-    const nameEl = document.getElementById('hm-sheet-name');
-    const removeBtn = document.getElementById('hm-sheet-remove-btn');
-    if (!backdrop || !avatarEl || !nameEl || !removeBtn) return;
-
-    nameEl.textContent = participant.name || 'Participant';
-    removeBtn.textContent = `Remove ${participant.name || 'participant'} from call`;
-
-    if (participant.avatar) {
-      avatarEl.style.backgroundImage = `url("${participant.avatar.replace(/"/g, '%22')}")`;
-      avatarEl.textContent = '';
-    } else {
-      avatarEl.style.backgroundImage = 'none';
-      avatarEl.textContent = (participant.name || 'U').charAt(0).toUpperCase();
-    }
-
-    backdrop.style.display = 'flex';
-  }
-
-  function closeActionSheet() {
-    activeMenuParticipant = null;
-    const backdrop = document.getElementById('hm-action-backdrop');
-    if (backdrop) backdrop.style.display = 'none';
-  }
-
-  function findRealButton(keywords) {
+  function findRealButton(keywords, excludeKeywords = []) {
     const btns = document.querySelectorAll('button, [role="button"]');
     for (const b of btns) {
-      if (b.closest('#hm-call-overlay') || b.id === 'hm-top-dots-btn') continue;
+      if (
+        b.closest('#hm-call-overlay') ||
+        b.id === 'hm-top-dots-btn' ||
+        b.closest('[role="gridcell"]') ||
+        b.closest('[role="listitem"]')
+      ) {
+        continue;
+      }
       const lbl = (
         (b.getAttribute('aria-label') || '') + ' ' +
         (b.getAttribute('title') || '') + ' ' +
         (b.innerText || '')
-      ).toLowerCase();
+      ).toLowerCase().trim();
+      if (!lbl) continue;
+      if (excludeKeywords.some((ex) => lbl.includes(ex))) continue;
       if (keywords.some((k) => lbl.includes(k))) {
         return b;
       }
@@ -718,30 +743,61 @@
     return null;
   }
 
-  function clickRealButton(keywords) {
-    const btn = findRealButton(keywords);
-    if (btn) btn.click();
+  function clickRealButton(keywords, excludeKeywords = []) {
+    const btn = findRealButton(keywords, excludeKeywords);
+    if (btn) {
+      btn.click();
+      return true;
+    }
+    return false;
+  }
+
+  function syncControlStates() {
+    const camBtn = document.getElementById('hm-btn-cam');
+    const micBtn = document.getElementById('hm-btn-mic');
+    const spkBtn = document.getElementById('hm-btn-speaker');
+
+    const realCam = findRealButton(['turn on camera', 'turn off camera', 'camera', 'video'], ['screen', 'participant']);
+    if (camBtn && realCam) {
+      const lbl = ((realCam.getAttribute('aria-label') || '') + ' ' + (realCam.getAttribute('title') || '')).toLowerCase();
+      const camIsOff = lbl.includes('turn on') || lbl.includes('enable') || realCam.getAttribute('aria-pressed') === 'false';
+      camBtn.innerHTML = camIsOff ? ICONS.camOff : ICONS.camOn;
+      camBtn.className = 'hm-ctrl-btn ' + (camIsOff ? 'hm-btn-off' : 'hm-btn-on');
+    }
+
+    const realMic = findRealButton(['mute microphone', 'unmute microphone', 'mute', 'unmute', 'microphone'], ['speaker', 'is muted', 'participant']);
+    if (micBtn && realMic) {
+      const lbl = ((realMic.getAttribute('aria-label') || '') + ' ' + (realMic.getAttribute('title') || '')).toLowerCase();
+      const micIsMuted = lbl.includes('unmute') || lbl.includes('turn on') || realMic.getAttribute('aria-pressed') === 'true';
+      micBtn.innerHTML = micIsMuted ? ICONS.micOff : ICONS.micOn;
+      micBtn.className = 'hm-ctrl-btn ' + (micIsMuted ? 'hm-btn-off' : 'hm-btn-on');
+    }
+
+    if (spkBtn) {
+      spkBtn.innerHTML = speakerOn ? ICONS.speakerOn : ICONS.speakerOff;
+      spkBtn.className = 'hm-ctrl-btn ' + (speakerOn ? 'hm-btn-on' : 'hm-btn-off');
+    }
   }
 
   function isInCall() {
     const href = location.href.toLowerCase();
     if (href.includes('/groupcall') || href.includes('/call')) return true;
-    if (findRealButton(['leave call', 'end call', 'hang up'])) return true;
-    const hasVideo = document.querySelector('video');
-    const hasMute = findRealButton(['mute', 'unmute', 'microphone']);
-    return Boolean(hasVideo && hasMute);
+    if (findRealButton(['leave call', 'end call', 'hang up'], ['participant'])) return true;
+    const hasMedia = document.querySelector('video, audio');
+    const hasMute = findRealButton(['mute', 'unmute', 'microphone'], ['participant']);
+    return Boolean(hasMedia && hasMute);
   }
 
-  function getBestTileImage(tile, excludedAvatarKeys) {
+  // Deep scan tile + all child elements for profile/background image
+  function getBestTileImage(tile) {
     let bestUrl = '';
     let maxScore = -1;
 
     tile.querySelectorAll('img').forEach((im) => {
-      const src = im.currentSrc || im.src || '';
-      if (!isValidProfileImgUrl(src)) return;
-      if (excludedAvatarKeys && excludedAvatarKeys.has(getAvatarKey(src))) return;
+      const src = getHighestResImgUrl(im);
+      if (!src) return;
       if (im.naturalWidth > 0 && im.naturalWidth < 28) return;
-      const area = (im.naturalWidth || 60) * (im.naturalHeight || 60);
+      const area = (im.naturalWidth || 100) * (im.naturalHeight || 100);
       if (area >= maxScore) {
         maxScore = area;
         bestUrl = src;
@@ -751,16 +807,23 @@
     if (!bestUrl) {
       tile.querySelectorAll('svg image').forEach((si) => {
         const href = si.getAttribute('xlink:href') || si.getAttribute('href') || '';
-        if (!isValidProfileImgUrl(href)) return;
-        if (excludedAvatarKeys && excludedAvatarKeys.has(getAvatarKey(href))) return;
-        bestUrl = href;
+        if (isValidProfileImgUrl(href)) bestUrl = href;
       });
     }
 
     if (!bestUrl) {
-      const bg = extractBgUrl(tile);
-      if (isValidProfileImgUrl(bg) && !(excludedAvatarKeys && excludedAvatarKeys.has(getAvatarKey(bg)))) {
-        bestUrl = bg;
+      const selfBg = extractBgUrl(tile);
+      if (isValidProfileImgUrl(selfBg)) bestUrl = selfBg;
+    }
+
+    if (!bestUrl) {
+      const bgNodes = tile.querySelectorAll('[style*="background-image"], div, span');
+      for (const el of bgNodes) {
+        const bg = extractBgUrl(el);
+        if (isValidProfileImgUrl(bg)) {
+          bestUrl = bg;
+          break;
+        }
       }
     }
 
@@ -768,43 +831,40 @@
   }
 
   function collectCallParticipants() {
+    const now = Date.now();
     const participants = [];
     const seenNames = new Set();
     const seenAvatarKeys = new Set();
     const processedTiles = [];
-    const { excludedNames, excludedAvatarKeys } = getExcludedGroupContext();
 
-    function addParticipant(rawName, avatar, muted, speaking, tileEl) {
-      const cleanName = normalizeName(rawName) || 'Participant';
+    function addParticipant(rawName, avatar, muted, speaking, sourceTile) {
+      const cleanName = normalizeName(rawName);
       const generic = isGenericName(cleanName);
 
-      if (!generic && excludedNames.has(cleanName.toLowerCase())) {
-        return;
-      }
-
       let bestAvatar = isValidProfileImgUrl(avatar) ? avatar : '';
-      if (bestAvatar && excludedAvatarKeys.has(getAvatarKey(bestAvatar))) {
-        bestAvatar = '';
+      if (!bestAvatar && !generic) {
+        bestAvatar = lookupCachedAvatar(cleanName);
       }
 
-      if (!bestAvatar && !generic && avatarCache.has(cleanName)) {
-        const cached = avatarCache.get(cleanName);
-        if (!excludedAvatarKeys.has(getAvatarKey(cached))) {
-          bestAvatar = cached;
-        }
-      }
+      if (generic && !bestAvatar) return;
+      if (generic && (rawName || '').toLowerCase().includes('connecting')) return;
 
+      const displayName = generic ? 'Member' : cleanName;
       const avatarKey = getAvatarKey(bestAvatar);
-      if (avatarKey && excludedAvatarKeys.has(avatarKey)) return;
+      const nameKey = generic ? '' : displayName.toLowerCase();
+      const memberKey = nameKey || avatarKey;
 
-      const nameKey = generic ? '' : cleanName.toLowerCase();
+      if (memberKey && removedUntilMap.has(memberKey)) {
+        if (removedUntilMap.get(memberKey) > now) return;
+        removedUntilMap.delete(memberKey);
+      }
 
       if (avatarKey && seenAvatarKeys.has(avatarKey)) {
         const existing = participants.find((p) => getAvatarKey(p.avatar) === avatarKey);
         if (existing) {
-          if (isGenericName(existing.name) && !generic) existing.name = cleanName;
+          if (existing.name === 'Member' && !generic) existing.name = displayName;
           if (muted) existing.muted = true;
-          if (!existing.tileEl && tileEl) existing.tileEl = tileEl;
+          if (!existing.sourceTile && sourceTile) existing.sourceTile = sourceTile;
         }
         return;
       }
@@ -817,22 +877,21 @@
             if (avatarKey) seenAvatarKeys.add(avatarKey);
           }
           if (muted) existing.muted = true;
-          if (!existing.tileEl && tileEl) existing.tileEl = tileEl;
+          if (!existing.sourceTile && sourceTile) existing.sourceTile = sourceTile;
         }
         return;
       }
-
-      if (generic && !bestAvatar) return;
 
       if (nameKey) seenNames.add(nameKey);
       if (avatarKey) seenAvatarKeys.add(avatarKey);
 
       participants.push({
-        name: cleanName,
+        key: memberKey,
+        name: displayName,
         avatar: bestAvatar,
         muted: Boolean(muted),
         speaking: Boolean(speaking),
-        tileEl: tileEl || null
+        sourceTile: sourceTile || null
       });
     }
 
@@ -849,14 +908,14 @@
     candidates.forEach((node) => {
       if (
         node.closest('#hm-call-overlay') ||
-        node.closest('[role="navigation"]') ||
-        node.closest('[role="complementary"]') ||
-        node.closest('header, [role="banner"]') ||
-        node.closest('[aria-label*="conversation" i], [aria-label*="thread" i], [aria-label*="chat list" i]')
+        node.closest('#hm-top-dots-btn') ||
+        node.closest('[role="navigation"]')
       ) {
         return;
       }
-      if (node.closest('button, [role="button"]') && !node.matches('[role="gridcell"], [role="listitem"]')) return;
+      if (node.closest('button, [role="button"]') && !node.matches('[role="gridcell"], [role="listitem"]')) {
+        return;
+      }
 
       const tile =
         node.tagName === 'VIDEO'
@@ -865,20 +924,14 @@
       if (!tile) return;
 
       const rect = tile.getBoundingClientRect();
-      if (rect.width < 45 || rect.height < 45) return;
+      if (rect.width < 40 || rect.height < 40) return;
 
       if (tile.querySelectorAll('video').length > 1) return;
       const distinctImgsInTile = new Set();
       tile.querySelectorAll('img').forEach((im) => {
-        const src = im.currentSrc || im.src || '';
-        if (isValidProfileImgUrl(src) && (im.naturalWidth === 0 || im.naturalWidth >= 28)) {
+        const src = getHighestResImgUrl(im);
+        if (src && (im.naturalWidth === 0 || im.naturalWidth >= 28)) {
           distinctImgsInTile.add(getAvatarKey(src));
-        }
-      });
-      tile.querySelectorAll('svg image').forEach((si) => {
-        const href = si.getAttribute('xlink:href') || si.getAttribute('href') || '';
-        if (isValidProfileImgUrl(href)) {
-          distinctImgsInTile.add(getAvatarKey(href));
         }
       });
       if (distinctImgsInTile.size > 1) return;
@@ -888,20 +941,12 @@
       }
 
       const rawLabel = (tile.getAttribute('aria-label') || '').trim();
-      const lines = (tile.innerText || '')
-        .split('\n')
-        .map((l) => l.trim())
-        .filter((l) => l && l.length < 60);
-      const textName = lines.find((l) => !isGenericName(normalizeName(l))) || lines[0] || '';
+      const textName = (tile.innerText || '').split('\n')[0].trim();
       let name = rawLabel || textName;
 
       if (!name || name.length > 60 || isGenericName(normalizeName(name))) {
         const altImg = tile.querySelector('img[alt]');
         if (altImg && altImg.alt) name = altImg.alt.trim();
-      }
-      if (!name || isGenericName(normalizeName(name))) {
-        const spanEl = tile.querySelector('[dir="auto"], span');
-        if (spanEl && spanEl.innerText) name = spanEl.innerText.trim();
       }
 
       const lower = (name || '').toLowerCase();
@@ -915,49 +960,35 @@
         lower.includes('add people') ||
         lower.includes('chat') ||
         lower.includes('conversation') ||
-        lower.includes('group photo') ||
-        lower.includes('group call')
+        lower.includes('connecting') ||
+        lower.includes('are you speaking')
       ) {
         return;
       }
 
-      if (excludedNames.has(normalizeName(name).toLowerCase())) {
-        return;
-      }
-
-      const imgUrl = getBestTileImage(tile, excludedAvatarKeys);
-      const hasMedia = Boolean(imgUrl || tile.querySelector('video'));
-      if (!hasMedia) return;
+      const imgUrl = getBestTileImage(tile);
+      const hasRealMedia = Boolean(imgUrl || (tile.querySelector('video') && !isGenericName(normalizeName(name))));
+      if (!hasRealMedia) return;
 
       processedTiles.push(tile);
 
       const isMuted =
         lower.includes('muted') ||
         Boolean(tile.querySelector('[aria-label*="muted" i], [data-icon="mic-off"]'));
+      const isSpeaking =
+        lower.includes('speaking') ||
+        lower.includes('talking');
 
-      addParticipant(name || 'Participant', imgUrl, isMuted, false, tile);
+      addParticipant(name, imgUrl, isMuted, isSpeaking, tile);
     });
 
     if (participants.length === 0) {
       rootScope.querySelectorAll('img').forEach((im) => {
-        if (
-          im.closest('#hm-call-overlay') ||
-          im.closest('[role="navigation"]') ||
-          im.closest('[role="complementary"]') ||
-          im.closest('header, [role="banner"]') ||
-          im.closest('[aria-label*="conversation" i], [aria-label*="thread" i]')
-        ) {
-          return;
-        }
-        const src = im.currentSrc || im.src || '';
-        if (!isValidProfileImgUrl(src)) return;
-        if (excludedAvatarKeys.has(getAvatarKey(src))) return;
+        if (im.closest('#hm-call-overlay') || im.closest('#hm-top-dots-btn') || im.closest('[role="navigation"]')) return;
+        const src = getHighestResImgUrl(im);
+        if (!src) return;
         if (im.naturalWidth > 0 && im.naturalWidth < 40) return;
-
-        const alt = (im.alt || '').trim() || (im.closest('[aria-label]')?.getAttribute('aria-label') || '').trim();
-        if (!alt || isGenericName(normalizeName(alt))) return;
-        if (excludedNames.has(normalizeName(alt).toLowerCase())) return;
-
+        const alt = (im.alt || '').trim();
         addParticipant(alt, src, false, false, im.closest('div'));
       });
     }
@@ -965,182 +996,97 @@
     return participants;
   }
 
-  // Trigger Messenger's real DOM "Remove from call" action for a specific participant
-  async function removeParticipantFromCall(participant) {
-    const wait = (ms) => new Promise((res) => setTimeout(res, ms));
-    const targetNameLower = (participant.name || '').toLowerCase();
-    const targetAvatarKey = getAvatarKey(participant.avatar);
-
-    function clickBestConfirmDialog() {
-      const dialogs = document.querySelectorAll('[role="dialog"]');
-      for (const dlg of dialogs) {
-        if (dlg.closest('#hm-call-overlay')) continue;
-        const btns = dlg.querySelectorAll('button, [role="button"]');
-        for (const b of btns) {
-          const txt = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).toLowerCase().trim();
-          if (
-            (txt.includes('remove') || txt.includes('confirm') || txt === 'ok' || txt.includes('সরান') || txt.includes('রিমুভ')) &&
-            !txt.includes('cancel') &&
-            !txt.includes('বাতিল')
-          ) {
-            b.click();
-            return true;
-          }
-        }
-      }
-      return false;
-    }
-
-    async function tryClickMenuRemove() {
-      const menus = document.querySelectorAll('[role="menu"], [role="listbox"], [role="dialog"]');
-      for (const menu of menus) {
-        if (menu.closest('#hm-call-overlay')) continue;
-        const items = menu.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], button, [role="button"]');
-        for (const item of items) {
-          const txt = (
-            (item.innerText || '') + ' ' +
-            (item.getAttribute('aria-label') || '')
-          ).toLowerCase().trim();
-          if (
-            txt.includes('remove') ||
-            txt.includes('kick') ||
-            txt.includes('drop') ||
-            txt.includes('সরান') ||
-            txt.includes('রিমুভ')
-          ) {
-            item.click();
-            await wait(220);
-            clickBestConfirmDialog();
-            await wait(250);
-            clickBestConfirmDialog();
-            return true;
-          }
-        }
-      }
-      return false;
-    }
-
-    function findMoreBtnInside(container) {
-      if (!container) return null;
-      const btns = container.querySelectorAll('button, [role="button"]');
-      for (const b of btns) {
-        const lbl = (
-          (b.getAttribute('aria-label') || '') + ' ' +
-          (b.getAttribute('title') || '') + ' ' +
-          (b.innerText || '')
-        ).toLowerCase();
-        if (
-          lbl.includes('remove') ||
-          lbl.includes('সরান') ||
-          lbl.includes('রিমুভ')
-        ) {
-          return { btn: b, directRemove: true };
-        }
-        if (
-          b.getAttribute('aria-haspopup') === 'menu' ||
-          lbl.includes('more') ||
-          lbl.includes('option') ||
-          lbl.includes('action') ||
-          lbl.includes('menu') ||
-          lbl.includes('আরও') ||
-          b.querySelectorAll('svg circle').length >= 3
-        ) {
-          return { btn: b, directRemove: false };
-        }
-      }
-      return null;
-    }
-
-    function locateDomNode() {
-      if (participant.tileEl && participant.tileEl.isConnected) {
-        return participant.tileEl;
-      }
-      const nodes = document.querySelectorAll('[role="gridcell"], [role="listitem"], [aria-label]');
-      for (const n of nodes) {
-        if (n.closest('#hm-call-overlay') || n.closest('[role="navigation"]')) continue;
-        const nLabel = normalizeName(n.getAttribute('aria-label') || n.innerText || '').toLowerCase();
-        if (targetNameLower && targetNameLower !== 'participant' && nLabel === targetNameLower) {
-          return n;
-        }
-        if (targetAvatarKey) {
-          const im = n.querySelector('img');
-          if (im && getAvatarKey(im.currentSrc || im.src || '') === targetAvatarKey) {
-            return n;
-          }
-        }
-      }
-      return null;
-    }
-
+  function removeMemberFromCall(participant) {
+    if (!participant) return;
     showToast(`Removing ${participant.name}...`);
 
-    const domTile = locateDomNode();
-    if (domTile) {
-      domTile.dispatchEvent(new MouseEvent('pointerenter', { bubbles: true }));
-      domTile.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
-      domTile.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-      await wait(100);
-
-      const found = findMoreBtnInside(domTile) || findMoreBtnInside(domTile.parentElement);
-      if (found) {
-        found.btn.click();
-        if (found.directRemove) {
-          await wait(220);
-          clickBestConfirmDialog();
-          showToast(`Removed ${participant.name}`);
-          setTimeout(() => { lastRenderSignature = ''; renderGrid(); }, 600);
-          return;
-        }
-        await wait(200);
-        if (await tryClickMenuRemove()) {
-          showToast(`Removed ${participant.name}`);
-          setTimeout(() => { lastRenderSignature = ''; renderGrid(); }, 600);
-          return;
-        }
-      }
+    let targetTile = participant.sourceTile;
+    if (!targetTile || !document.body.contains(targetTile)) {
+      const freshList = collectCallParticipants();
+      const match = freshList.find((p) => p.key === participant.key || p.name === participant.name);
+      targetTile = match ? match.sourceTile : null;
     }
 
-    const peopleBtn = findRealButton(['people', 'participant', 'roster', 'show everyone', 'members', 'ব্যক্তি', 'অংশগ্রহণকারী']);
-    if (peopleBtn) {
-      peopleBtn.click();
-      await wait(350);
+    if (!targetTile) {
+      showToast('Member tile not found in Messenger');
+      return;
+    }
 
-      const rows = document.querySelectorAll('[role="listitem"], [role="row"], [role="gridcell"]');
-      for (const row of rows) {
-        if (row.closest('#hm-call-overlay')) continue;
-        const rowText = (row.innerText || row.getAttribute('aria-label') || '').toLowerCase();
-        const matchByName = targetNameLower && targetNameLower !== 'participant' && rowText.includes(targetNameLower);
-        let matchByImg = false;
-        if (!matchByName && targetAvatarKey) {
-          row.querySelectorAll('img').forEach((im) => {
-            if (getAvatarKey(im.currentSrc || im.src || '') === targetAvatarKey) matchByImg = true;
-          });
+    ['pointerover', 'mouseover', 'mouseenter'].forEach((evtType) => {
+      targetTile.dispatchEvent(new MouseEvent(evtType, { bubbles: true, cancelable: true }));
+    });
+
+    setTimeout(() => {
+      const tileButtons = targetTile.querySelectorAll('button, [role="button"]');
+      let actionBtn = null;
+
+      for (const b of tileButtons) {
+        const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.innerText || '')).toLowerCase();
+        if (lbl.includes('remove') || lbl.includes('kick')) {
+          actionBtn = b;
+          break;
         }
-        if (matchByName || matchByImg) {
-          row.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
-          await wait(80);
-          const found = findMoreBtnInside(row);
-          if (found) {
-            found.btn.click();
-            if (found.directRemove) {
-              await wait(220);
-              clickBestConfirmDialog();
-              showToast(`Removed ${participant.name}`);
-              setTimeout(() => { lastRenderSignature = ''; renderGrid(); }, 600);
-              return;
-            }
-            await wait(200);
-            if (await tryClickMenuRemove()) {
-              showToast(`Removed ${participant.name}`);
-              setTimeout(() => { lastRenderSignature = ''; renderGrid(); }, 600);
-              return;
+        if (lbl.includes('more') || lbl.includes('options') || lbl.includes('actions') || lbl.includes('menu')) {
+          actionBtn = b;
+        }
+      }
+
+      if (!actionBtn) {
+        const listItems = document.querySelectorAll('[role="listitem"]');
+        for (const li of listItems) {
+          if (li.closest('#hm-call-overlay')) continue;
+          if ((li.innerText || '').toLowerCase().includes(participant.name.toLowerCase())) {
+            const btn = li.querySelector('button, [role="button"]');
+            if (btn) {
+              actionBtn = btn;
+              break;
             }
           }
         }
       }
-    }
 
-    showToast(`Could not remove ${participant.name} (host permission required or unavailable)`);
+      if (!actionBtn) {
+        showToast('Remove option not available (Host only)');
+        return;
+      }
+
+      actionBtn.click();
+
+      let attempts = 0;
+      const pollMenu = setInterval(() => {
+        attempts++;
+        const menuItems = document.querySelectorAll('[role="menuitem"], [role="menu"] button, [role="dialog"] button');
+        for (const item of menuItems) {
+          if (item.closest('#hm-call-overlay')) continue;
+          const txt = ((item.innerText || '') + ' ' + (item.getAttribute('aria-label') || '')).toLowerCase();
+          if (txt.includes('remove') || txt.includes('kick')) {
+            clearInterval(pollMenu);
+            item.click();
+            removedUntilMap.set(participant.key, Date.now() + 8000);
+            lastRenderSignature = '';
+            renderGrid();
+            showToast(`Removed ${participant.name}`);
+
+            setTimeout(() => {
+              const confirmBtns = document.querySelectorAll('[role="dialog"] button, [role="dialog"] [role="button"]');
+              for (const cb of confirmBtns) {
+                if (cb.closest('#hm-call-overlay')) continue;
+                const cTxt = (cb.innerText || '').toLowerCase().trim();
+                if (cTxt === 'remove' || cTxt === 'confirm' || cTxt === 'yes') {
+                  cb.click();
+                  break;
+                }
+              }
+            }, 200);
+            return;
+          }
+        }
+        if (attempts >= 8) {
+          clearInterval(pollMenu);
+          showToast('Remove option not found in menu');
+        }
+      }, 100);
+    }, 100);
   }
 
   function renderGrid() {
@@ -1149,14 +1095,7 @@
     if (!grid) return;
 
     const list = collectCallParticipants();
-    const sig = JSON.stringify(
-      list.map((p) => ({
-        name: p.name,
-        avatar: p.avatar,
-        muted: p.muted,
-        speaking: p.speaking
-      }))
-    );
+    const sig = JSON.stringify(list.map((p) => [p.key, p.name, p.avatar, p.muted, p.speaking]));
     if (sig === lastRenderSignature) return;
     lastRenderSignature = sig;
 
@@ -1164,81 +1103,101 @@
     const headerTitle = document.getElementById('hm-header-title');
     const headerSub = document.getElementById('hm-header-sub');
     if (headerTitle) {
-      headerTitle.textContent = total > 0 ? `${total} participants · Group call` : 'Connecting · Group call';
+      headerTitle.textContent = 'Group Call Members';
     }
     if (headerSub) {
-      headerSub.textContent = total > 0 ? `${total} people` : '';
+      headerSub.textContent = total > 0 ? `${total} active in call` : 'Waiting for members...';
+    }
+
+    const prevScrollTop = grid.scrollTop;
+    const frag = document.createDocumentFragment();
+
+    if (total === 0) {
+      const empty = document.createElement('div');
+      empty.id = 'hm-empty-state';
+      empty.textContent = 'No other members have joined this call yet.';
+      frag.appendChild(empty);
+    } else {
+      list.forEach((p) => {
+        const tile = document.createElement('div');
+        tile.className = 'hm-tile' + (p.speaking ? ' hm-speaking' : '');
+
+        const safeName = escapeHtml(p.name);
+        const initial = escapeHtml((p.name || 'M').charAt(0).toUpperCase());
+        const safeUrl = p.avatar ? escapeHtml(p.avatar) : '';
+
+        tile.innerHTML = `
+          ${safeUrl ? `
+            <div class="hm-tile-bg" style="background-image: url(&quot;${safeUrl}&quot;);">
+              <img class="hm-tile-bg-img" src="${safeUrl}" alt="" decoding="async" loading="eager">
+            </div>
+          ` : ''}
+          <div class="hm-tile-scrim"></div>
+          ${p.muted ? `<div class="hm-muted-badge" title="Muted">${ICONS.micOff.replace('width="22" height="22"', 'width="14" height="14"')}</div>` : ''}
+          <div class="hm-tile-inner">
+            <div class="hm-avatar-box">
+              <div class="hm-avatar-wrap">
+                <div class="hm-avatar-circle">
+                  ${safeUrl ? `<img class="hm-avatar-img" src="${safeUrl}" alt="${safeName}" decoding="async" loading="eager">` : initial}
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="hm-tile-footer">
+            <div class="hm-tile-name" title="${safeName}">${safeName}</div>
+            <button class="hm-tile-dots-btn" type="button" aria-label="Remove ${safeName}" title="Remove from call">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
+                <circle cx="5" cy="12" r="2.2"></circle>
+                <circle cx="12" cy="12" r="2.2"></circle>
+                <circle cx="19" cy="12" r="2.2"></circle>
+              </svg>
+            </button>
+          </div>
+        `;
+
+        const bgImgEl = tile.querySelector('.hm-tile-bg-img');
+        if (bgImgEl) {
+          bgImgEl.addEventListener('error', () => {
+            bgImgEl.style.display = 'none';
+          }, { once: true });
+        }
+
+        const imgEl = tile.querySelector('.hm-avatar-img');
+        if (imgEl) {
+          imgEl.addEventListener('error', () => {
+            const circle = imgEl.parentElement;
+            if (circle) circle.textContent = p.name.charAt(0).toUpperCase();
+          }, { once: true });
+        }
+
+        const dotsBtn = tile.querySelector('.hm-tile-dots-btn');
+        if (dotsBtn) {
+          dotsBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            removeMemberFromCall(p);
+          });
+        }
+
+        frag.appendChild(tile);
+      });
     }
 
     grid.innerHTML = '';
+    grid.appendChild(frag);
+    grid.scrollTop = prevScrollTop;
+  }
 
-    const displayList = total > 0 ? list : [{ name: 'Connecting...', avatar: '', muted: false, speaking: false, tileEl: null, placeholder: true }];
-
-    displayList.forEach((p) => {
-      const tile = document.createElement('div');
-      tile.className = 'hm-tile' + (p.speaking ? ' hm-speaking' : '');
-      tile.setAttribute('title', p.name);
-
-      const safeUrl = p.avatar ? p.avatar.replace(/"/g, '%22') : '';
-      const initial = (p.name || 'U').charAt(0).toUpperCase();
-
-      if (safeUrl) {
-        const bgEl = document.createElement('div');
-        bgEl.className = 'hm-tile-bg';
-        bgEl.style.backgroundImage = `url("${safeUrl}")`;
-        tile.appendChild(bgEl);
+  function scheduleRender() {
+    if (renderTimer) return;
+    renderTimer = setTimeout(() => {
+      renderTimer = null;
+      harvestAvatars();
+      if (overlayActive) {
+        renderGrid();
+        syncControlStates();
       }
-
-      const scrim = document.createElement('div');
-      scrim.className = 'hm-tile-scrim';
-      tile.appendChild(scrim);
-
-      if (p.muted) {
-        const mutedBadge = document.createElement('div');
-        mutedBadge.className = 'hm-muted-badge';
-        mutedBadge.textContent = '🔇';
-        tile.appendChild(mutedBadge);
-      }
-
-      const avatarWrap = document.createElement('div');
-      avatarWrap.className = 'hm-avatar-wrap';
-      const avatarCircle = document.createElement('div');
-      avatarCircle.className = 'hm-avatar-circle';
-      if (safeUrl) {
-        avatarCircle.style.backgroundImage = `url("${safeUrl}")`;
-      } else {
-        avatarCircle.textContent = initial;
-      }
-      avatarWrap.appendChild(avatarCircle);
-      tile.appendChild(avatarWrap);
-
-      const nameEl = document.createElement('div');
-      nameEl.className = 'hm-tile-name';
-      nameEl.textContent = p.name;
-      tile.appendChild(nameEl);
-
-      if (!p.placeholder) {
-        const dotsBtn = document.createElement('button');
-        dotsBtn.type = 'button';
-        dotsBtn.className = 'hm-tile-dots';
-        dotsBtn.setAttribute('aria-label', 'Options for participant');
-        dotsBtn.innerHTML = `
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
-            <circle cx="5" cy="12" r="2.2"></circle>
-            <circle cx="12" cy="12" r="2.2"></circle>
-            <circle cx="19" cy="12" r="2.2"></circle>
-          </svg>
-        `;
-        dotsBtn.addEventListener('click', (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          openActionSheet(p);
-        });
-        tile.appendChild(dotsBtn);
-      }
-
-      grid.appendChild(tile);
-    });
+    }, 220);
   }
 
   function toggleOverlay(show) {
@@ -1248,17 +1207,19 @@
     const btn = document.getElementById('hm-top-dots-btn');
     if (overlay) overlay.style.display = show ? 'flex' : 'none';
     if (btn) btn.classList.toggle('hm-active', show);
-    if (!show) closeActionSheet();
     if (show) {
       lastRenderSignature = '';
+      ensureMediaPlaying();
+      harvestAvatars();
       renderGrid();
+      syncControlStates();
     }
   }
 
   window.__hmToggleOverlay = toggleOverlay;
 
   function tick() {
-    injectStylesAndFilters();
+    injectStyles();
     createOverlayElements();
     harvestAvatars();
 
@@ -1267,19 +1228,30 @@
     if (btn) {
       btn.style.display = inCall ? 'flex' : 'none';
     }
+    if (inCall) {
+      ensureMediaPlaying();
+    }
     if (!inCall && overlayActive) {
       toggleOverlay(false);
     }
     if (overlayActive) {
       renderGrid();
+      syncControlStates();
     }
   }
 
   setInterval(tick, 900);
-  const observer = new MutationObserver(() => {
-    harvestAvatars();
-    if (overlayActive) renderGrid();
+
+  const observer = new MutationObserver((mutations) => {
+    const hasExternalChange = mutations.some((m) => {
+      const target = m.target;
+      return !(target && target.closest && (target.closest('#hm-call-overlay') || target.closest('#hm-top-dots-btn')));
+    });
+    if (hasExternalChange) {
+      scheduleRender();
+    }
   });
+
   if (document.body) {
     observer.observe(document.body, { childList: true, subtree: true });
   }
