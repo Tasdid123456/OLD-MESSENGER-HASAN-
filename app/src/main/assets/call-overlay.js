@@ -13,9 +13,12 @@
   }
   ensureViewport();
 
-  const avatarCache = new Map();
+  const avatarCache = new Map(); // lowercase name -> url
   const reactionCache = new Map();
   let cachedGroupName = '';
+  let lastKnownParticipants = [];
+  let lastParticipantsTime = 0;
+  let triedAutoPeople = false;
   let overlayActive = false;
   let hasOpenedOnce = false;
   let speakerLoud = true;
@@ -24,7 +27,12 @@
 
   function isValidProfileImgUrl(url) {
     if (!url || typeof url !== 'string') return false;
-    if (!url.startsWith('http://') && !url.startsWith('https://') && !url.startsWith('data:image/')) {
+    if (
+      !url.startsWith('http://') &&
+      !url.startsWith('https://') &&
+      !url.startsWith('data:image/') &&
+      !url.startsWith('blob:')
+    ) {
       return false;
     }
     if (url.startsWith('data:image/svg+xml')) return false;
@@ -41,7 +49,8 @@
       url.includes('scontent') ||
       url.includes('graph.facebook.com') ||
       url.includes('fbsbx.com') ||
-      url.startsWith('data:image/')
+      url.startsWith('data:image/') ||
+      url.startsWith('blob:')
     );
   }
 
@@ -53,6 +62,7 @@
   function getAvatarKey(url) {
     if (!url) return '';
     if (url.startsWith('data:image/')) return url.slice(0, 120);
+    if (url.startsWith('blob:')) return url;
     try {
       const u = new URL(url);
       if (u.hostname.includes('fbcdn.net') || u.hostname.includes('fbsbx.com')) {
@@ -68,30 +78,93 @@
     }
   }
 
+  function isStatusOrUiText(raw) {
+    if (!raw) return true;
+    const lower = raw.replace(/\s+/g, ' ').trim().toLowerCase();
+    if (!lower || lower.length < 2) return true;
+    const exactOrContains = [
+      'are you speaking',
+      "you're muted",
+      'you are muted',
+      'microphone is muted',
+      'microphone is off',
+      'camera is off',
+      'connecting',
+      'reconnecting',
+      'ringing',
+      'calling',
+      'waiting for others',
+      'no one else is here',
+      'video call',
+      'audio call',
+      'voice call',
+      'group call',
+      'messenger',
+      'facebook',
+      'active now',
+      'chats',
+      'in call',
+      'on call',
+      'call ended',
+      'something went wrong',
+      'participant',
+      'participants',
+      'people in call',
+      'who is in this call',
+      'add people',
+      'turn on',
+      'turn off',
+      'share screen',
+      'share your screen',
+      'leave call',
+      'end call',
+      'hang up',
+      'more options',
+      'settings',
+      'search'
+    ];
+    if (exactOrContains.some((p) => lower === p || lower === p + '...' || lower === p + '?')) return true;
+    if (/^(are you speaking|you are muted|you're muted|waiting for others|connecting|reconnecting|ringing|calling)/i.test(lower)) {
+      return true;
+    }
+    if (/^\d+\s*(participants|people|in call|members)/i.test(lower)) return true;
+    return false;
+  }
+
+  function isControlLabel(raw) {
+    if (!raw) return false;
+    const lower = raw.replace(/\s+/g, ' ').trim().toLowerCase();
+    return /^(mute|unmute|turn\s+(on|off)|enable|disable|leave|end\s+call|hang\s+up|decline|share(\s+your)?\s+screen|stop\s+sharing|present|settings|more\s+options|options|add\s+people|invite|participants|show\s+participants|hide\s+participants|people|chat|open\s+chat|show\s+chat|close|back|switch\s+camera|flip\s+camera|raise\s+hand|lower\s+hand|reactions?|send\s+a?\s*reaction|audio(\s+settings)?|speaker|full\s*screen|exit\s+full\s*screen|change\s+layout|layout|minimize|maximize|return\s+to\s+call)\b/i.test(
+      lower
+    );
+  }
+
   function normalizeName(raw) {
     if (!raw) return '';
     return raw
       .replace(/\s+/g, ' ')
       .split(',')[0]
       .split('\n')[0]
-      .replace(/\b(is speaking|is talking|is muted|muted|unmuted|video is off|camera off|pin|unpin|more options|remove from call)\b/gi, '')
-      .replace(/'s\s*(video|camera|audio|screen)$/i, '')
+      .replace(
+        /\b(is speaking|is talking|is muted|microphone is muted|mic is muted|mic off|muted|unmuted|video is off|camera is off|camera off|video off|connecting\.{0,3}|ringing\.{0,3}|calling\.{0,3}|pin|unpin|more options|remove from call)\b/gi,
+        ''
+      )
+      .replace(/'s\s*(video|camera|audio|screen|avatar|profile picture)$/i, '')
+      .replace(/^your\s+(video|camera|screen)$/i, 'You')
       .trim();
   }
 
   function isGenericName(name) {
     if (!name) return true;
-    const lower = name.toLowerCase();
+    const lower = name.toLowerCase().trim();
+    if (isStatusOrUiText(lower) || isControlLabel(lower)) return true;
     return (
-      lower === 'participant' ||
       lower === 'video' ||
       lower === 'call' ||
-      lower === 'group call' ||
-      lower === 'messenger' ||
-      lower === 'facebook' ||
-      lower === 'connecting...' ||
-      lower === 'active now' ||
-      lower === 'chats' ||
+      lower === 'speaker' ||
+      lower === 'microphone' ||
+      lower === 'camera' ||
+      lower === 'unknown' ||
       lower.includes('participants') ||
       lower.includes('people in call') ||
       lower.length < 2
@@ -99,7 +172,7 @@
   }
 
   function extractBgUrl(el) {
-    if (!el) return '';
+    if (!el || !(el instanceof Element)) return '';
     const bg = getComputedStyle(el).backgroundImage;
     if (!bg || bg === 'none') return '';
     const match = bg.match(/url\(["']?(.*?)["']?\)/);
@@ -108,13 +181,20 @@
 
   function detectGroupName() {
     const candidates = [];
-    const headings = document.querySelectorAll(
-      '[role="dialog"] h1, [role="dialog"] h2, [role="main"] h1, [role="main"] h2, [role="banner"] h1, a[href*="/t/"][aria-current="page"] span'
-    );
+
+    const threadLink = document.querySelector('a[href*="/t/"][aria-current="page"] span, [role="banner"] h1');
+    if (threadLink && !threadLink.closest('#hm-call-overlay') && !threadLink.closest('#hm-mini-bar')) {
+      const txt = (threadLink.innerText || threadLink.textContent || '').trim().split('\n')[0];
+      if (txt && txt.length >= 2 && txt.length <= 70 && !isGenericName(txt)) {
+        candidates.push(txt);
+      }
+    }
+
+    const headings = document.querySelectorAll('[role="main"] h1, [role="main"] h2, [role="dialog"] h1, [role="dialog"] h2');
     headings.forEach((el) => {
       if (el.closest('#hm-call-overlay') || el.closest('#hm-mini-bar')) return;
       const txt = (el.innerText || el.textContent || '').trim().split('\n')[0];
-      if (txt && txt.length >= 2 && txt.length <= 70 && !isGenericName(txt) && !/^\d+\s*(participants|people|in call)/i.test(txt)) {
+      if (txt && txt.length >= 2 && txt.length <= 70 && !isGenericName(txt)) {
         candidates.push(txt);
       }
     });
@@ -124,6 +204,7 @@
         .replace(/^\(\d+\)\s*/, '')
         .replace(/\s*\|\s*Messenger.*$/i, '')
         .replace(/\s*-\s*Messenger.*$/i, '')
+        .replace(/^Messenger\s*\|\s*/i, '')
         .trim();
       if (cleanedTitle && !isGenericName(cleanedTitle) && cleanedTitle.length <= 70) {
         candidates.push(cleanedTitle);
@@ -136,38 +217,38 @@
     return cachedGroupName || 'Group call';
   }
 
+  function cacheAvatarForName(rawName, src, widthHint) {
+    const cleanName = normalizeName(rawName);
+    if (!cleanName || isGenericName(cleanName) || cleanName.length >= 80) return;
+    if (cachedGroupName && cleanName.toLowerCase() === cachedGroupName.toLowerCase()) return;
+    const key = cleanName.toLowerCase();
+    const prev = avatarCache.get(key);
+    if (!prev || (widthHint && widthHint >= 80)) {
+      avatarCache.set(key, src);
+    }
+  }
+
   function harvestAvatars() {
-    const imgs = document.querySelectorAll('img');
-    imgs.forEach((img) => {
+    document.querySelectorAll('img').forEach((img) => {
       if (img.closest('#hm-call-overlay') || img.closest('#hm-mini-bar')) return;
       const src = img.currentSrc || img.src || '';
       if (!isValidProfileImgUrl(src)) return;
-      if (img.naturalWidth > 0 && img.naturalWidth < 28) return;
+      if (img.naturalWidth > 0 && img.naturalWidth < 20) return;
 
       const label =
         (img.alt || '').trim() ||
         (img.getAttribute('aria-label') || '').trim() ||
         (img.closest('[aria-label]')?.getAttribute('aria-label') || '').trim();
 
-      const cleanName = normalizeName(label);
-      if (cleanName && !isGenericName(cleanName) && cleanName !== cachedGroupName && cleanName.length < 80) {
-        const prev = avatarCache.get(cleanName);
-        if (!prev || img.naturalWidth >= 100) {
-          avatarCache.set(cleanName, src);
-        }
-      }
+      cacheAvatarForName(label, src, img.naturalWidth || 60);
     });
 
-    const svgImgs = document.querySelectorAll('svg image');
-    svgImgs.forEach((svgImg) => {
+    document.querySelectorAll('svg image').forEach((svgImg) => {
       if (svgImg.closest('#hm-call-overlay') || svgImg.closest('#hm-mini-bar')) return;
       const href = svgImg.getAttribute('xlink:href') || svgImg.getAttribute('href') || '';
       if (!isValidProfileImgUrl(href)) return;
       const aria = (svgImg.closest('[aria-label]')?.getAttribute('aria-label') || '').trim();
-      const cleanName = normalizeName(aria);
-      if (cleanName && !isGenericName(cleanName) && cleanName !== cachedGroupName && !avatarCache.has(cleanName)) {
-        avatarCache.set(cleanName, href);
-      }
+      cacheAvatarForName(aria, href, 60);
     });
   }
 
@@ -190,7 +271,6 @@
     const style = document.createElement('style');
     style.id = 'hm-call-styles';
     style.textContent = `
-      /* Top-Right 3-Dot Toggle Button */
       #hm-top-dots-btn {
         position: fixed;
         top: 12px;
@@ -225,7 +305,6 @@
         background: rgba(130, 134, 142, 0.85);
       }
 
-      /* Mini Bar when minimized (sits neatly left of 3-dot button) */
       #hm-mini-bar {
         position: fixed;
         top: 10px;
@@ -423,7 +502,6 @@
         box-shadow: inset 0 0 0 2px #28c76f;
       }
 
-      /* Profile picture as blurred call box background */
       .hm-tile-bg {
         position: absolute;
         inset: -4px;
@@ -658,7 +736,6 @@
   function createOverlayElements() {
     if (document.getElementById('hm-top-dots-btn')) return;
 
-    // Top-Right 3-Dot Toggle Button (appears when in call)
     const topBtn = document.createElement('button');
     topBtn.id = 'hm-top-dots-btn';
     topBtn.setAttribute('aria-label', 'Toggle Call Grid');
@@ -677,7 +754,6 @@
     });
     document.body.appendChild(topBtn);
 
-    // Floating Mini Bar (shown when user has minimized back to Messenger chat)
     const miniBar = document.createElement('div');
     miniBar.id = 'hm-mini-bar';
     miniBar.innerHTML = `
@@ -707,10 +783,10 @@
     document.getElementById('hm-mini-end').addEventListener('click', () => {
       clickRealButton(['leave', 'end call', 'hang up', 'decline']);
       hasOpenedOnce = false;
+      lastKnownParticipants = [];
       toggleOverlay(false);
     });
 
-    // Main Call Overlay
     const overlay = document.createElement('div');
     overlay.id = 'hm-call-overlay';
     overlay.innerHTML = `
@@ -814,6 +890,7 @@
     document.getElementById('hm-btn-end').addEventListener('click', () => {
       clickRealButton(['leave', 'end call', 'hang up', 'decline']);
       hasOpenedOnce = false;
+      lastKnownParticipants = [];
       toggleOverlay(false);
     });
   }
@@ -948,7 +1025,7 @@
     tile.querySelectorAll('img').forEach((im) => {
       const src = im.currentSrc || im.src || '';
       if (!isValidProfileImgUrl(src)) return;
-      if (im.naturalWidth > 0 && im.naturalWidth < 28) return;
+      if (im.naturalWidth > 0 && im.naturalWidth < 20) return;
       const area = (im.naturalWidth || 60) * (im.naturalHeight || 60);
       if (area >= maxScore) {
         maxScore = area;
@@ -964,8 +1041,19 @@
     }
 
     if (!bestUrl) {
-      const bg = extractBgUrl(tile);
-      if (isValidProfileImgUrl(bg)) bestUrl = bg;
+      const bgSelf = extractBgUrl(tile);
+      if (isValidProfileImgUrl(bgSelf)) {
+        bestUrl = bgSelf;
+      } else {
+        const bgEls = tile.querySelectorAll('div, span');
+        for (const el of bgEls) {
+          const bg = extractBgUrl(el);
+          if (isValidProfileImgUrl(bg)) {
+            bestUrl = bg;
+            break;
+          }
+        }
+      }
     }
 
     return bestUrl;
@@ -988,6 +1076,89 @@
     return null;
   }
 
+  function isExcludedScope(el) {
+    if (!el || !(el instanceof Element)) return true;
+    return Boolean(
+      el.closest('#hm-call-overlay') ||
+      el.closest('#hm-mini-bar') ||
+      el.closest('#hm-action-modal') ||
+      el.closest('[role="navigation"]') ||
+      el.closest('[role="banner"]') ||
+      el.closest('[role="complementary"]') ||
+      el.closest('[role="log"]') ||
+      el.closest('[role="textbox"]') ||
+      el.closest('[contenteditable="true"]')
+    );
+  }
+
+  function findCallRootScope() {
+    // 1. Check for a real full-size call dialog (never small popups like "Are you speaking?")
+    const dialogs = document.querySelectorAll('[role="dialog"]');
+    for (const dlg of dialogs) {
+      if (isExcludedScope(dlg)) continue;
+      const rect = dlg.getBoundingClientRect();
+      if (rect.width < 220 || rect.height < 220) continue;
+      const hasEndBtn = Array.from(dlg.querySelectorAll('button, [role="button"]')).some((b) => {
+        const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).toLowerCase();
+        return lbl.includes('leave') || lbl.includes('end call') || lbl.includes('hang up');
+      });
+      if (hasEndBtn || dlg.querySelector('video')) {
+        return dlg;
+      }
+    }
+
+    // 2. Walk up from the real "Leave/End call" button without swallowing chat logs or sidebar
+    const endBtn = findRealButton(['leave call', 'end call', 'hang up']) || findRealButton(['mute', 'unmute', 'microphone']);
+    if (endBtn) {
+      let cur = endBtn.parentElement;
+      let best = cur;
+      while (cur && cur !== document.body && cur !== document.documentElement) {
+        if (cur.querySelector('[role="log"]') || cur.querySelector('[role="navigation"]')) {
+          break;
+        }
+        best = cur;
+        cur = cur.parentElement;
+      }
+      if (best && best.getBoundingClientRect().height >= 120) {
+        return best;
+      }
+    }
+
+    return document.querySelector('[role="main"]') || document.body;
+  }
+
+  function extractNameFromTile(tile) {
+    const rawLabel = (tile.getAttribute('aria-label') || '').trim();
+    if (rawLabel && !isControlLabel(rawLabel)) {
+      const n = normalizeName(rawLabel);
+      if (n && !isGenericName(n)) return rawLabel;
+    }
+
+    const altImg = tile.querySelector('img[alt]');
+    if (altImg && altImg.alt && !isGenericName(normalizeName(altImg.alt))) {
+      return altImg.alt.trim();
+    }
+
+    const ariaChild = tile.querySelector('[aria-label]');
+    if (ariaChild) {
+      const childLbl = (ariaChild.getAttribute('aria-label') || '').trim();
+      if (childLbl && !isControlLabel(childLbl) && !isGenericName(normalizeName(childLbl))) {
+        return childLbl;
+      }
+    }
+
+    const lines = (tile.innerText || '')
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const line of lines) {
+      if (line.length <= 60 && !isControlLabel(line) && !isGenericName(normalizeName(line))) {
+        return line;
+      }
+    }
+    return rawLabel || '';
+  }
+
   function collectCallParticipants() {
     const participants = [];
     const seenNames = new Set();
@@ -999,13 +1170,19 @@
       const cleanName = normalizeName(rawName) || 'Participant';
       const generic = isGenericName(cleanName);
 
-      if (groupNameLower && cleanName.toLowerCase() === groupNameLower && !(domTile && domTile.querySelector('video'))) {
+      if (
+        groupNameLower &&
+        cleanName.toLowerCase() === groupNameLower &&
+        !(domTile && domTile.querySelector('video')) &&
+        participants.length > 0
+      ) {
         return;
       }
 
       let bestAvatar = isValidProfileImgUrl(avatar) ? avatar : '';
-      if (!bestAvatar && !generic && avatarCache.has(cleanName)) {
-        bestAvatar = avatarCache.get(cleanName);
+      if (!bestAvatar && !generic) {
+        const cached = avatarCache.get(cleanName.toLowerCase());
+        if (cached) bestAvatar = cached;
       }
 
       const avatarKey = getAvatarKey(bestAvatar);
@@ -1058,95 +1235,124 @@
       });
     }
 
-    const callDialog = document.querySelector('[role="dialog"]');
-    const rootScope =
-      callDialog && callDialog.querySelector('video, [aria-label*="call" i], [aria-label*="mute" i]')
-        ? callDialog
-        : document.querySelector('[role="main"]') || document.body;
+    const rootScope = findCallRootScope();
 
-    const candidates = rootScope.querySelectorAll(
-      '[role="gridcell"], [role="listitem"], [aria-label], video'
+    // Strategy A: Grid/list/aria/video tiles, sorted smallest area first (innermost tiles first)
+    const rawNodes = Array.from(
+      rootScope.querySelectorAll('[role="gridcell"], [role="listitem"], [aria-label], video')
     );
 
-    candidates.forEach((node) => {
-      if (
-        node.closest('#hm-call-overlay') ||
-        node.closest('#hm-mini-bar') ||
-        node.closest('#hm-action-modal') ||
-        node.closest('[role="navigation"]') ||
-        node.closest('[role="banner"]') ||
-        node.closest('[role="complementary"]') ||
-        node.closest('[role="log"]')
-      ) {
+    const candidateTiles = [];
+    rawNodes.forEach((node) => {
+      if (isExcludedScope(node)) return;
+      if (node.closest('a[href*="/t/"]')) return;
+
+      const nodeAria = (node.getAttribute && node.getAttribute('aria-label')) || '';
+      if (node.matches('button, [role="button"]') && isControlLabel(nodeAria || node.innerText || '')) {
         return;
       }
-      if (node.closest('button, [role="button"]') && !node.matches('[role="gridcell"], [role="listitem"]')) return;
 
       const tile =
         node.tagName === 'VIDEO'
-          ? node.closest('[role="gridcell"], [role="listitem"], div[aria-label], div')
+          ? node.closest('[role="gridcell"], [role="listitem"], div[aria-label]') || node.parentElement
           : node;
-      if (!tile) return;
+      if (!tile || isExcludedScope(tile)) return;
 
       const rect = tile.getBoundingClientRect();
-      if (rect.width < 55 || rect.height < 55) return;
+      if (rect.width < 32 || rect.height < 32) return;
 
+      // Skip containers that clearly hold multiple separate participant cells
       if (tile.querySelectorAll('video').length > 1) return;
-      const distinctImgsInTile = new Set();
-      tile.querySelectorAll('img').forEach((im) => {
-        const src = im.currentSrc || im.src || '';
-        if (isValidProfileImgUrl(src) && (im.naturalWidth === 0 || im.naturalWidth >= 28)) {
-          distinctImgsInTile.add(getAvatarKey(src));
-        }
-      });
-      if (distinctImgsInTile.size > 1) return;
+      if (tile.querySelectorAll('[role="gridcell"], [role="listitem"]').length > 1) return;
 
+      candidateTiles.push({ tile, area: rect.width * rect.height });
+    });
+
+    candidateTiles.sort((a, b) => a.area - b.area);
+
+    candidateTiles.forEach(({ tile }) => {
       if (processedTiles.some((pt) => pt.contains(tile) || tile.contains(pt))) return;
 
       const rawLabel = (tile.getAttribute('aria-label') || '').trim();
-      const textName = (tile.innerText || '').split('\n')[0].trim();
-      let name = rawLabel || textName;
+      if (rawLabel && isControlLabel(rawLabel)) return;
 
-      if (!name || name.length > 60 || isGenericName(normalizeName(name))) {
-        const altImg = tile.querySelector('img[alt]');
-        if (altImg && altImg.alt) name = altImg.alt.trim();
-      }
-
-      const lower = (name || '').toLowerCase();
-      if (
-        (lower.includes('mute') && lower.includes('microphone')) ||
-        lower.includes('camera') ||
-        lower.includes('leave') ||
-        lower.includes('end call') ||
-        lower.includes('share screen') ||
-        lower.includes('settings') ||
-        lower.includes('add people') ||
-        lower.includes('conversation') ||
-        lower.includes('group photo') ||
-        lower.includes('thread')
-      ) {
-        return;
-      }
-
+      const extracted = extractNameFromTile(tile);
+      const cleanName = normalizeName(extracted);
       const imgUrl = getBestTileImage(tile);
       const hasVideo = Boolean(tile.querySelector('video'));
+      const mutedIcon = Boolean(tile.querySelector('[aria-label*="muted" i], [data-icon="mic-off"]'));
+
+      if (!imgUrl && !hasVideo && isGenericName(cleanName)) return;
+
       const isCallTile = Boolean(
         hasVideo ||
+        imgUrl ||
+        mutedIcon ||
+        tile.matches('[role="gridcell"], [role="listitem"]') ||
         tile.closest('[role="grid"]') ||
-        tile.querySelector('[aria-label*="muted" i], [data-icon*="mic" i]') ||
-        rawLabel
+        (rawLabel && !isGenericName(cleanName))
       );
-      if (!isCallTile || (!imgUrl && !hasVideo)) return;
+      if (!isCallTile) return;
 
       processedTiles.push(tile);
 
-      const isMuted =
-        lower.includes('muted') ||
-        Boolean(tile.querySelector('[aria-label*="muted" i], [data-icon="mic-off"]'));
-
+      const lowerRaw = (extracted + ' ' + rawLabel).toLowerCase();
+      const isMuted = lowerRaw.includes('muted') || mutedIcon;
       const reaction = detectTileReaction(tile);
-      addParticipant(name || 'Participant', imgUrl, isMuted, false, tile, reaction);
+
+      addParticipant(extracted || 'Participant', imgUrl, isMuted, false, tile, reaction);
     });
+
+    // Strategy B: Fallback profile avatar proximity scanner (catches tiles without role/aria-label)
+    const avatarNodes = rootScope.querySelectorAll('img, svg image');
+    avatarNodes.forEach((av) => {
+      if (isExcludedScope(av) || av.closest('a[href*="/t/"]')) return;
+      const src =
+        av.tagName.toLowerCase() === 'img'
+          ? av.currentSrc || av.src || ''
+          : av.getAttribute('xlink:href') || av.getAttribute('href') || '';
+      if (!isValidProfileImgUrl(src)) return;
+      if (av.tagName.toLowerCase() === 'img' && av.naturalWidth > 0 && av.naturalWidth < 20) return;
+
+      const key = getAvatarKey(src);
+      if (key && seenAvatarKeys.has(key)) return;
+
+      let cur = av.parentElement;
+      let chosenTile = null;
+      let chosenName = '';
+
+      for (let depth = 0; depth < 5 && cur && cur !== rootScope && cur !== document.body; depth++) {
+        if (isExcludedScope(cur)) break;
+        const rect = cur.getBoundingClientRect();
+        if (rect.width >= 36 && rect.height >= 36) {
+          const nameTry = extractNameFromTile(cur);
+          if (nameTry && !isGenericName(normalizeName(nameTry))) {
+            chosenTile = cur;
+            chosenName = nameTry;
+            break;
+          }
+          if (!chosenTile) chosenTile = cur;
+        }
+        cur = cur.parentElement;
+      }
+
+      if (chosenTile && (chosenName || av.getAttribute('alt'))) {
+        const finalName = chosenName || av.getAttribute('alt');
+        const isMuted = Boolean(chosenTile.querySelector('[aria-label*="muted" i], [data-icon="mic-off"]'));
+        addParticipant(finalName, src, isMuted, false, chosenTile, detectTileReaction(chosenTile));
+      }
+    });
+
+    if (participants.length > 0) {
+      lastKnownParticipants = participants;
+      lastParticipantsTime = Date.now();
+      return participants;
+    }
+
+    // Keep last known participants briefly if a transient popup ("Are you speaking?") temporarily hides tiles
+    if (lastKnownParticipants.length > 0 && Date.now() - lastParticipantsTime < 6000) {
+      return lastKnownParticipants;
+    }
 
     return participants;
   }
@@ -1206,7 +1412,8 @@
 
     grid.innerHTML = '';
 
-    const renderList = total > 0 ? list : [{ name: 'Connecting...', avatar: '', muted: false, speaking: false, reaction: null }];
+    const renderList =
+      total > 0 ? list : [{ name: 'Connecting...', avatar: '', muted: false, speaking: false, reaction: null }];
 
     renderList.forEach((p) => {
       const tile = document.createElement('div');
@@ -1299,8 +1506,23 @@
     if (miniBar) miniBar.style.display = !show && inCall && hasOpenedOnce ? 'flex' : 'none';
 
     if (show) {
+      harvestAvatars();
       lastRenderSignature = '';
       renderGrid();
+
+      // If no participants were rendered yet in DOM, safely expand collapsed People/Participants drawer once
+      if (collectCallParticipants().length === 0 && !triedAutoPeople) {
+        const peopleBtn = findRealButton(['people', 'participants', 'show participants']);
+        if (peopleBtn && peopleBtn.getAttribute('aria-expanded') === 'false') {
+          triedAutoPeople = true;
+          peopleBtn.click();
+          setTimeout(() => {
+            harvestAvatars();
+            lastRenderSignature = '';
+            renderGrid();
+          }, 300);
+        }
+      }
     }
   }
 
@@ -1332,7 +1554,9 @@
       renderGrid();
     } else {
       hasOpenedOnce = false;
+      triedAutoPeople = false;
       cachedGroupName = '';
+      lastKnownParticipants = [];
       if (overlayActive) toggleOverlay(false);
       if (miniBar) miniBar.style.display = 'none';
     }
