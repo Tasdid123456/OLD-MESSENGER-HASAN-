@@ -14,22 +14,19 @@
   }
   ensureViewport();
 
-  const avatarCache = new Map();
+  const avatarCache = new Map(); // name -> { url, score }
   const removedUntilMap = new Map();
   let overlayActive = false;
+  let minimizedMode = false;
   let lastRenderSignature = '';
-  let speakerOn = true;
+  let speakerOn = false; // false = Quiet/Normal, 1st tap -> true (Loud), 2nd tap -> false (Quiet)
+  let speakerUserToggled = false;
   let renderTimer = null;
   let toastTimer = null;
-
-  function escapeHtml(str) {
-    return String(str || '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
-  }
+  let keepAliveCtx = null;
+  let keepAliveStarted = false;
+  let visibilityGuarded = false;
+  let currentActionParticipant = null;
 
   function showToast(msg) {
     const el = document.getElementById('hm-toast');
@@ -42,7 +39,147 @@
     }, 2400);
   }
 
-  // Keep WebRTC media elements playing smoothly in Android WebView (prevents stuck "Connecting...")
+  function clampMiniBarPosition() {
+    const bar = document.getElementById('hm-mini-bar');
+    if (!bar || bar.style.display === 'none') return;
+    if (bar.style.left && bar.style.left !== 'auto') {
+      const leftVal = parseFloat(bar.style.left) || 8;
+      const topVal = parseFloat(bar.style.top) || 64;
+      bar.style.left = Math.max(8, Math.min(window.innerWidth - bar.offsetWidth - 8, leftVal)) + 'px';
+      bar.style.top = Math.max(8, Math.min(window.innerHeight - bar.offsetHeight - 8, topVal)) + 'px';
+    }
+  }
+
+  // Keep WebRTC call alive when Android Home button is pressed or WebView goes background
+  function installBackgroundCallGuard() {
+    if (visibilityGuarded) return;
+    visibilityGuarded = true;
+
+    try {
+      const origHiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
+      const origVisDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState');
+
+      Object.defineProperty(document, 'hidden', {
+        configurable: true,
+        get: function () {
+          if (isInCall()) return false;
+          return origHiddenDesc && origHiddenDesc.get ? origHiddenDesc.get.call(this) : false;
+        }
+      });
+
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: function () {
+          if (isInCall()) return 'visible';
+          return origVisDesc && origVisDesc.get ? origVisDesc.get.call(this) : 'visible';
+        }
+      });
+    } catch (e) {}
+
+    const blockIfInCall = (e) => {
+      if (isInCall()) {
+        e.stopImmediatePropagation();
+        ensureMediaPlaying();
+        activateMediaSession();
+        if (overlayActive && !minimizedMode && (window.innerHeight < 300 || window.innerWidth < 300)) {
+          setMinimized(true);
+        }
+      }
+    };
+
+    document.addEventListener('visibilitychange', blockIfInCall, true);
+    document.addEventListener('webkitvisibilitychange', blockIfInCall, true);
+    window.addEventListener('pagehide', () => {
+      if (isInCall()) ensureMediaPlaying();
+    }, true);
+    window.addEventListener('blur', () => {
+      if (isInCall()) {
+        ensureMediaPlaying();
+        setTimeout(ensureMediaPlaying, 250);
+      }
+    }, true);
+    window.addEventListener('focus', () => {
+      if (isInCall()) ensureMediaPlaying();
+    }, true);
+    window.addEventListener('resize', () => {
+      clampMiniBarPosition();
+      if (!isInCall()) return;
+      if (overlayActive && window.innerHeight < 280 && !minimizedMode) {
+        setMinimized(true);
+      }
+    });
+  }
+
+  function startAudioKeepAlive() {
+    if (keepAliveStarted) {
+      if (keepAliveCtx && keepAliveCtx.state === 'suspended') {
+        keepAliveCtx.resume().catch(() => {});
+      }
+      return;
+    }
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      keepAliveCtx = new AudioCtx();
+      const osc = keepAliveCtx.createOscillator();
+      const gain = keepAliveCtx.createGain();
+      gain.gain.value = 0.00001; // Inaudible signal to keep Android WebView audio thread awake
+      osc.frequency.value = 1;
+      osc.connect(gain);
+      gain.connect(keepAliveCtx.destination);
+      osc.start();
+      keepAliveStarted = true;
+    } catch (e) {}
+  }
+
+  function activateMediaSession() {
+    try {
+      if ('mediaSession' in navigator) {
+        if (window.MediaMetadata && !navigator.mediaSession.metadata) {
+          navigator.mediaSession.metadata = new MediaMetadata({
+            title: 'Group Voice/Video Call',
+            artist: 'Messenger Call Active',
+            album: 'Active Call'
+          });
+        }
+        navigator.mediaSession.playbackState = 'playing';
+      }
+    } catch (e) {}
+  }
+
+  function applySpeakerOutputState(forceHardwareCall) {
+    if (forceHardwareCall) {
+      try {
+        if (window.Android && typeof window.Android.setSpeakerphoneOn === 'function') {
+          window.Android.setSpeakerphoneOn(speakerOn);
+        }
+      } catch (e) {}
+    }
+
+    if (!speakerUserToggled) return;
+
+    const targetVolume = speakerOn ? 1.0 : 0.25;
+    document.querySelectorAll('audio, video').forEach((m) => {
+      if (m.closest('#hm-call-overlay')) {
+        if (m.tagName === 'VIDEO') m.muted = true;
+        return;
+      }
+      const isRemoteAudioEl =
+        m.tagName === 'AUDIO' ||
+        (m.srcObject && typeof m.srcObject.getAudioTracks === 'function' && m.srcObject.getAudioTracks().length > 0);
+      if (isRemoteAudioEl && (m.srcObject || m.src)) {
+        m.muted = false;
+        try {
+          m.volume = targetVolume;
+        } catch (e) {}
+        if (m.paused && m.readyState >= 2) {
+          m.play().catch(() => {});
+        }
+      }
+    });
+  }
+
+  // Keep WebRTC media elements playing smoothly in Android WebView
   function ensureMediaPlaying() {
     try {
       const mediaEls = document.querySelectorAll('audio, video');
@@ -56,6 +193,12 @@
           el.play().catch(() => {});
         }
       });
+      if (speakerUserToggled) {
+        applySpeakerOutputState(false);
+      }
+      if (keepAliveCtx && keepAliveCtx.state === 'suspended') {
+        keepAliveCtx.resume().catch(() => {});
+      }
     } catch (e) {}
   }
 
@@ -82,13 +225,59 @@
     );
   }
 
+  // Upgrade unsigned / Graph API URLs up to 8K (7680px) safely while preserving original as fallback
+  function buildHighResUrlInfo(url) {
+    if (!url || !isValidProfileImgUrl(url)) return { primary: '', fallback: '' };
+    let upgraded = url;
+    try {
+      if (url.includes('graph.facebook.com') && url.includes('/picture')) {
+        const u = new URL(url);
+        u.searchParams.set('width', '7680');
+        u.searchParams.set('height', '7680');
+        upgraded = u.toString();
+      } else if (
+        (url.includes('fbcdn.net') || url.includes('scontent')) &&
+        !url.includes('oh=') &&
+        !url.includes('_nc_ohc=')
+      ) {
+        upgraded = url
+          .replace(/([/_])p\d+x\d+/gi, '$1p7680x7680')
+          .replace(/([/_])s\d+x\d+/gi, '$1s7680x7680');
+      }
+    } catch (e) {}
+    return { primary: upgraded, fallback: url };
+  }
+
+  function scoreImageQuality(url, naturalW, naturalH) {
+    let score = 0;
+    if (naturalW > 0 && naturalH > 0) {
+      score = Math.max(score, naturalW * naturalH);
+    }
+    if (url) {
+      const dimMatch = url.match(/(?:p|s)(\d+)x(\d+)/i);
+      if (dimMatch) {
+        score = Math.max(score, parseInt(dimMatch[1], 10) * parseInt(dimMatch[2], 10));
+      }
+      const wMatch = url.match(/[?&]width=(\d+)/i);
+      if (wMatch) {
+        const w = parseInt(wMatch[1], 10);
+        score = Math.max(score, w * w);
+      }
+      if (!url.match(/(?:p|s)(?:24|32|40|48|50|60|64|80|100)x/i) && score === 0) {
+        score = 640000;
+      }
+    }
+    return score || 1000;
+  }
+
   // Pick the highest resolution URL from img srcset without altering signed query params
   function getHighestResImgUrl(img) {
     if (!img) return '';
     let bestUrl = img.currentSrc || img.src || img.getAttribute('data-src') || '';
+    let maxScore = scoreImageQuality(bestUrl, img.naturalWidth || 0, img.naturalHeight || 0);
+
     const srcset = img.getAttribute('srcset');
     if (srcset) {
-      let maxScore = -1;
       srcset.split(',').forEach((entry) => {
         const parts = entry.trim().split(/\s+/);
         const url = parts[0];
@@ -96,10 +285,13 @@
         const descriptor = parts[1] || '1x';
         let score = 1;
         if (descriptor.endsWith('w')) {
-          score = parseInt(descriptor, 10) || 1;
+          const w = parseInt(descriptor, 10) || 1;
+          score = w * w;
         } else if (descriptor.endsWith('x')) {
-          score = (parseFloat(descriptor) || 1) * 1000;
+          const mul = parseFloat(descriptor) || 1;
+          score = mul * mul * 40000;
         }
+        score = Math.max(score, scoreImageQuality(url, 0, 0));
         if (score >= maxScore) {
           maxScore = score;
           bestUrl = url;
@@ -175,65 +367,98 @@
     const cleanName = normalizeName(rawName);
     if (!cleanName || isGenericName(cleanName) || cleanName.length >= 80) return;
     if (!isValidProfileImgUrl(url)) return;
+
+    const quality = Math.max(scoreHint || 0, scoreImageQuality(url, 0, 0));
     const prev = avatarCache.get(cleanName);
-    if (!prev || scoreHint >= 100 || url.length > prev.length) {
-      avatarCache.set(cleanName, url);
+    if (!prev || quality > prev.score) {
+      avatarCache.set(cleanName, { url, score: quality });
     }
   }
 
   function lookupCachedAvatar(cleanName) {
     if (!cleanName || isGenericName(cleanName)) return '';
-    if (avatarCache.has(cleanName)) return avatarCache.get(cleanName);
+    if (avatarCache.has(cleanName)) return avatarCache.get(cleanName).url;
     const targetLower = cleanName.toLowerCase();
     for (const [k, v] of avatarCache.entries()) {
-      if (k.toLowerCase() === targetLower) return v;
+      if (k.toLowerCase() === targetLower) return v.url;
     }
-    // Partial unique match (e.g. "Hasan" vs "Hasan Ali")
     const matches = [];
     for (const [k, v] of avatarCache.entries()) {
       const kl = k.toLowerCase();
       if (kl.startsWith(targetLower + ' ') || targetLower.startsWith(kl + ' ')) {
-        matches.push(v);
+        matches.push(v.url);
       }
     }
     return matches.length === 1 ? matches[0] : '';
   }
 
+  function findHigherResFromReactProps(el) {
+    try {
+      const key = Object.keys(el).find((k) => k.startsWith('__reactProps$') || k.startsWith('__reactFiber$'));
+      if (!key) return '';
+      let found = '';
+      const visited = new Set();
+      function scan(obj, depth) {
+        if (!obj || typeof obj !== 'object' || depth > 3 || visited.has(obj)) return;
+        visited.add(obj);
+        for (const k of Object.keys(obj)) {
+          const val = obj[k];
+          if (typeof val === 'string' && isValidProfileImgUrl(val)) {
+            if (!found || scoreImageQuality(val, 0, 0) > scoreImageQuality(found, 0, 0)) {
+              found = val;
+            }
+          } else if (val && typeof val === 'object' && depth < 3) {
+            scan(val, depth + 1);
+          }
+        }
+      }
+      scan(el[key], 0);
+      return found;
+    } catch (e) {
+      return '';
+    }
+  }
+
   function harvestAvatars() {
     const imgs = document.querySelectorAll('img');
     imgs.forEach((img) => {
-      if (img.closest('#hm-call-overlay') || img.closest('#hm-top-dots-btn')) return;
-      const src = getHighestResImgUrl(img);
+      if (img.closest('#hm-call-overlay') || img.closest('#hm-top-dots-btn') || img.closest('#hm-mini-bar')) return;
+      let src = getHighestResImgUrl(img);
       if (!src) return;
       if (img.naturalWidth > 0 && img.naturalWidth < 28) return;
+
+      const reactUrl = findHigherResFromReactProps(img);
+      if (reactUrl && scoreImageQuality(reactUrl, 0, 0) > scoreImageQuality(src, img.naturalWidth, img.naturalHeight)) {
+        src = reactUrl;
+      }
 
       const label =
         (img.alt || '').trim() ||
         (img.getAttribute('aria-label') || '').trim() ||
         (img.closest('[aria-label]')?.getAttribute('aria-label') || '').trim();
 
-      saveAvatarToCache(label, src, img.naturalWidth || 60);
+      const area = (img.naturalWidth || 60) * (img.naturalHeight || 60);
+      saveAvatarToCache(label, src, area);
     });
 
     const svgImgs = document.querySelectorAll('svg image');
     svgImgs.forEach((svgImg) => {
-      if (svgImg.closest('#hm-call-overlay')) return;
+      if (svgImg.closest('#hm-call-overlay') || svgImg.closest('#hm-mini-bar')) return;
       const href = svgImg.getAttribute('xlink:href') || svgImg.getAttribute('href') || '';
       if (!isValidProfileImgUrl(href)) return;
       const aria = (svgImg.closest('[aria-label]')?.getAttribute('aria-label') || '').trim();
-      saveAvatarToCache(aria, href, 80);
+      saveAvatarToCache(aria, href, 6400);
     });
 
-    // Also harvest inline background-image avatars from Messenger rows/tiles
     document.querySelectorAll('[style*="background-image"]').forEach((el) => {
-      if (el.closest('#hm-call-overlay') || el.closest('#hm-top-dots-btn')) return;
+      if (el.closest('#hm-call-overlay') || el.closest('#hm-top-dots-btn') || el.closest('#hm-mini-bar')) return;
       const bgUrl = extractBgUrl(el);
       if (!isValidProfileImgUrl(bgUrl)) return;
       const aria = (
         (el.getAttribute('aria-label') || '') ||
         (el.closest('[aria-label]')?.getAttribute('aria-label') || '')
       ).trim();
-      saveAvatarToCache(aria, bgUrl, 80);
+      saveAvatarToCache(aria, bgUrl, 6400);
     });
   }
 
@@ -277,6 +502,63 @@
         color: #000000;
       }
 
+      /* Minimized floating pill so call list minimizes cleanly & stays active */
+      #hm-mini-bar {
+        position: fixed;
+        top: 64px;
+        right: 12px;
+        display: none;
+        align-items: center;
+        gap: 7px;
+        padding: 7px 9px 7px 12px;
+        border-radius: 999px;
+        background: rgba(14, 18, 26, 0.95);
+        border: 1px solid rgba(40, 199, 111, 0.58);
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.65);
+        color: #ffffff;
+        z-index: 2147483646;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        touch-action: none;
+        user-select: none;
+      }
+      .hm-mini-dot {
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: #28c76f;
+        box-shadow: 0 0 8px #28c76f;
+        flex-shrink: 0;
+      }
+      #hm-mini-text {
+        font-size: 12.5px;
+        font-weight: 600;
+        white-space: nowrap;
+        cursor: pointer;
+        padding-right: 2px;
+      }
+      .hm-mini-icon-btn {
+        width: 30px;
+        height: 30px;
+        border-radius: 50%;
+        border: none;
+        background: rgba(255, 255, 255, 0.14);
+        color: #ffffff;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        padding: 0;
+        -webkit-tap-highlight-color: transparent;
+      }
+      .hm-mini-icon-btn.hm-mini-on {
+        background: #ffffff;
+        color: #111111;
+      }
+      .hm-mini-icon-btn.hm-mini-expand {
+        background: #28c76f;
+        color: #08120c;
+      }
+
       /* Fullscreen flex column so header, grid, and bottom controls NEVER overlap */
       #hm-call-overlay {
         position: fixed;
@@ -307,7 +589,7 @@
         z-index: 5;
       }
 
-      #hm-back-btn {
+      .hm-hdr-btn {
         width: 36px;
         height: 36px;
         border-radius: 50%;
@@ -326,6 +608,7 @@
         display: flex;
         flex-direction: column;
         min-width: 0;
+        flex: 1;
       }
       #hm-header-title {
         color: #ffffff;
@@ -379,7 +662,7 @@
         padding: 48px 16px;
       }
 
-      /* Unbreakable card sizing across all Android WebViews (zero collapse, zero overlap) */
+      /* Unbreakable card sizing across all Android WebViews */
       .hm-tile {
         position: relative;
         width: 100%;
@@ -398,7 +681,31 @@
         box-shadow: 0 0 0 1px rgba(40, 199, 111, 0.35), 0 8px 20px rgba(0, 0, 0, 0.55);
       }
 
-      /* 100% reliable crisp background image layer */
+      /* Live Video Layer inside Call Box */
+      .hm-tile-video {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        object-position: center;
+        z-index: 2;
+        display: none;
+        background: #000000;
+        pointer-events: none;
+      }
+      .hm-tile.hm-has-video .hm-tile-video {
+        display: block;
+      }
+      .hm-tile.hm-has-video .hm-tile-inner,
+      .hm-tile.hm-has-video .hm-tile-bg {
+        display: none;
+      }
+      .hm-tile-video.hm-mirror {
+        transform: scaleX(-1);
+      }
+
+      /* Ultra-crisp 8K-ready high-quality background profile rendering */
       .hm-tile-bg {
         position: absolute;
         inset: 0;
@@ -407,6 +714,7 @@
         pointer-events: none;
         background-size: cover;
         background-position: center;
+        transform: translateZ(0);
       }
       .hm-tile-bg-img {
         width: 100%;
@@ -414,22 +722,23 @@
         object-fit: cover;
         object-position: center;
         display: block;
-        filter: brightness(0.68) contrast(1.06) saturate(1.08);
+        filter: brightness(0.76) contrast(1.08) saturate(1.1);
         image-rendering: -webkit-optimize-contrast;
         image-rendering: high-quality;
+        backface-visibility: hidden;
       }
       .hm-tile-scrim {
         position: absolute;
         inset: 0;
-        z-index: 1;
+        z-index: 3;
         pointer-events: none;
-        background: linear-gradient(to bottom, rgba(0,0,0,0.16) 0%, rgba(0,0,0,0.28) 55%, rgba(0,0,0,0.78) 100%);
+        background: linear-gradient(to bottom, rgba(0,0,0,0.12) 0%, rgba(0,0,0,0.18) 58%, rgba(0,0,0,0.78) 100%);
       }
 
       .hm-tile-inner {
         position: absolute;
         inset: 0;
-        z-index: 2;
+        z-index: 3;
         display: flex;
         flex-direction: column;
         align-items: center;
@@ -438,7 +747,6 @@
         box-sizing: border-box;
       }
 
-      /* Perfect 1:1 circle box on every screen resolution */
       .hm-avatar-box {
         width: 48%;
         max-width: 86px;
@@ -474,6 +782,8 @@
         display: block;
         image-rendering: -webkit-optimize-contrast;
         image-rendering: high-quality;
+        backface-visibility: hidden;
+        transform: translateZ(0);
       }
 
       .hm-tile-footer {
@@ -486,7 +796,7 @@
         align-items: center;
         justify-content: space-between;
         gap: 6px;
-        z-index: 3;
+        z-index: 4;
       }
 
       .hm-tile-name {
@@ -496,7 +806,7 @@
         font-size: 12px;
         font-weight: 600;
         line-height: 1.25;
-        background: rgba(0, 0, 0, 0.62);
+        background: rgba(0, 0, 0, 0.65);
         border: 1px solid rgba(255, 255, 255, 0.14);
         padding: 4px 8px;
         border-radius: 10px;
@@ -511,7 +821,7 @@
         height: 28px;
         border-radius: 10px;
         border: 1px solid rgba(255, 255, 255, 0.18);
-        background: rgba(0, 0, 0, 0.58);
+        background: rgba(0, 0, 0, 0.65);
         color: #ffffff;
         display: flex;
         align-items: center;
@@ -522,8 +832,9 @@
         -webkit-tap-highlight-color: transparent;
       }
       .hm-tile-dots-btn:active {
-        background: #ea2626;
-        border-color: #ea2626;
+        background: #28c76f;
+        color: #000000;
+        border-color: #28c76f;
       }
 
       .hm-muted-badge {
@@ -535,11 +846,32 @@
         border-radius: 50%;
         background: rgba(234, 38, 38, 0.92);
         color: #ffffff;
-        display: flex;
+        display: none;
         align-items: center;
         justify-content: center;
-        z-index: 3;
+        z-index: 4;
         box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
+      }
+      .hm-tile.hm-is-muted .hm-muted-badge {
+        display: flex;
+      }
+
+      .hm-video-badge {
+        position: absolute;
+        top: 8px;
+        left: 8px;
+        padding: 2px 7px;
+        border-radius: 8px;
+        background: rgba(40, 199, 111, 0.88);
+        color: #06140c;
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.4px;
+        z-index: 4;
+        display: none;
+      }
+      .hm-tile.hm-has-video .hm-video-badge {
+        display: inline-block;
       }
 
       #hm-controls {
@@ -585,6 +917,73 @@
         color: #ffffff;
       }
 
+      /* Tile 3-Dots Action Sheet (Mute / Remove) */
+      #hm-action-backdrop {
+        position: absolute;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.65);
+        z-index: 20;
+        display: none;
+        align-items: flex-end;
+        justify-content: center;
+        padding: 14px;
+        box-sizing: border-box;
+      }
+      #hm-action-backdrop.hm-open {
+        display: flex;
+      }
+      #hm-action-sheet {
+        width: 100%;
+        max-width: 420px;
+        background: #141923;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 18px;
+        padding: 14px;
+        box-sizing: border-box;
+        box-shadow: 0 12px 30px rgba(0, 0, 0, 0.75);
+      }
+      #hm-action-title {
+        color: #ffffff;
+        font-size: 15px;
+        font-weight: 700;
+        text-align: center;
+        padding: 4px 8px 12px 8px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+        margin-bottom: 10px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .hm-sheet-btn {
+        width: 100%;
+        padding: 13px 14px;
+        border-radius: 12px;
+        border: none;
+        background: rgba(255, 255, 255, 0.08);
+        color: #ffffff;
+        font-size: 14px;
+        font-weight: 600;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        cursor: pointer;
+        margin-bottom: 8px;
+        -webkit-tap-highlight-color: transparent;
+      }
+      .hm-sheet-btn:last-child {
+        margin-bottom: 0;
+      }
+      .hm-sheet-btn.hm-sheet-danger {
+        background: rgba(234, 38, 38, 0.2);
+        color: #ff6b6b;
+        border: 1px solid rgba(234, 38, 38, 0.4);
+      }
+      .hm-sheet-btn.hm-sheet-cancel {
+        background: rgba(255, 255, 255, 0.04);
+        color: rgba(255, 255, 255, 0.72);
+      }
+
       #hm-toast {
         position: fixed;
         top: 66px;
@@ -619,10 +1018,38 @@
     camOff: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 16v1a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2m5.66 0H14a2 2 0 0 1 2 2v3.34l1 1L23 7v10"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>`,
     micOn: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><line x1="12" y1="19" x2="12" y2="23"></line><line x1="8" y1="23" x2="16" y2="23"></line></svg>`,
     micOff: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="1" y1="1" x2="23" y2="23"></line><path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6"></path><path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23"></path><line x1="12" y1="19" x2="12" y2="23"></line><line x1="8" y1="23" x2="16" y2="23"></line></svg>`,
-    speakerOn: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>`,
-    speakerOff: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><line x1="23" y1="9" x2="17" y2="15"></line><line x1="17" y1="9" x2="23" y2="15"></line></svg>`,
+    speakerLoud: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>`,
+    speakerQuiet: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>`,
     endCall: `<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.28-.7.28-.28 0-.53-.11-.71-.29L.29 13.08a.996.996 0 0 1 0-1.41C2.98 8.99 7.26 7 12 7s9.02 1.99 11.71 4.67c.39.39.39 1.02 0 1.41l-2.48 2.48c-.18.18-.43.29-.71.29-.27 0-.52-.11-.7-.28-.79-.74-1.69-1.36-2.67-1.85-.33-.16-.56-.5-.56-.9v-3.1C15.15 9.25 13.6 9 12 9z"/></svg>`
   };
+
+  function makeMiniBarDraggable(bar) {
+    let startX = 0, startY = 0, origLeft = 0, origTop = 0, dragging = false;
+    bar.addEventListener('touchstart', (e) => {
+      if (e.target.closest('button')) return;
+      const t = e.touches[0];
+      const rect = bar.getBoundingClientRect();
+      startX = t.clientX;
+      startY = t.clientY;
+      origLeft = rect.left;
+      origTop = rect.top;
+      dragging = true;
+    }, { passive: true });
+
+    bar.addEventListener('touchmove', (e) => {
+      if (!dragging) return;
+      const t = e.touches[0];
+      const dx = t.clientX - startX;
+      const dy = t.clientY - startY;
+      bar.style.right = 'auto';
+      bar.style.left = Math.max(8, Math.min(window.innerWidth - bar.offsetWidth - 8, origLeft + dx)) + 'px';
+      bar.style.top = Math.max(8, Math.min(window.innerHeight - bar.offsetHeight - 8, origTop + dy)) + 'px';
+    }, { passive: true });
+
+    bar.addEventListener('touchend', () => {
+      dragging = false;
+    });
+  }
 
   function createOverlayElements() {
     if (document.getElementById('hm-top-dots-btn')) return;
@@ -641,15 +1068,51 @@
       e.preventDefault();
       e.stopPropagation();
       ensureMediaPlaying();
-      toggleOverlay(!overlayActive);
+      startAudioKeepAlive();
+      activateMediaSession();
+      if (minimizedMode) {
+        setMinimized(false);
+      } else {
+        toggleOverlay(!overlayActive);
+      }
     });
     document.body.appendChild(btn);
+
+    const miniBar = document.createElement('div');
+    miniBar.id = 'hm-mini-bar';
+    miniBar.innerHTML = `
+      <span class="hm-mini-dot"></span>
+      <span id="hm-mini-text">Call Active</span>
+      <button class="hm-mini-icon-btn" id="hm-mini-mic" title="Mic">${ICONS.micOn.replace('width="22" height="22"', 'width="15" height="15"')}</button>
+      <button class="hm-mini-icon-btn" id="hm-mini-spk" title="Speaker">${ICONS.speakerQuiet.replace('width="22" height="22"', 'width="15" height="15"')}</button>
+      <button class="hm-mini-icon-btn hm-mini-expand" id="hm-mini-expand" title="Expand">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="15 3 21 3 21 9"></polyline>
+          <polyline points="9 21 3 21 3 15"></polyline>
+          <line x1="21" y1="3" x2="14" y2="10"></line>
+          <line x1="3" y1="21" x2="10" y2="14"></line>
+        </svg>
+      </button>
+    `;
+    document.body.appendChild(miniBar);
+    makeMiniBarDraggable(miniBar);
+
+    document.getElementById('hm-mini-text').addEventListener('click', () => setMinimized(false));
+    document.getElementById('hm-mini-expand').addEventListener('click', () => setMinimized(false));
+    document.getElementById('hm-mini-mic').addEventListener('click', (e) => {
+      e.stopPropagation();
+      document.getElementById('hm-btn-mic')?.click();
+    });
+    document.getElementById('hm-mini-spk').addEventListener('click', (e) => {
+      e.stopPropagation();
+      document.getElementById('hm-btn-speaker')?.click();
+    });
 
     const overlay = document.createElement('div');
     overlay.id = 'hm-call-overlay';
     overlay.innerHTML = `
       <div id="hm-top-header">
-        <button id="hm-back-btn" aria-label="Back">
+        <button class="hm-hdr-btn" id="hm-back-btn" aria-label="Back">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="15 18 9 12 15 6"></polyline>
           </svg>
@@ -658,14 +1121,27 @@
           <div id="hm-header-title">Group Call Members</div>
           <div id="hm-header-sub">0 active in call</div>
         </div>
+        <button class="hm-hdr-btn" id="hm-min-btn" aria-label="Minimize Call List" title="Minimize">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
+            <line x1="5" y1="12" x2="19" y2="12"></line>
+          </svg>
+        </button>
       </div>
       <div id="hm-toast"></div>
       <div id="hm-grid"></div>
       <div id="hm-controls">
         <button class="hm-ctrl-btn hm-btn-off" id="hm-btn-cam" title="Camera">${ICONS.camOff}</button>
         <button class="hm-ctrl-btn hm-btn-off" id="hm-btn-mic" title="Microphone">${ICONS.micOn}</button>
-        <button class="hm-ctrl-btn hm-btn-on" id="hm-btn-speaker" title="Speaker">${ICONS.speakerOn}</button>
+        <button class="hm-ctrl-btn hm-btn-off" id="hm-btn-speaker" title="Speaker">${ICONS.speakerQuiet}</button>
         <button class="hm-ctrl-btn hm-end" id="hm-btn-end" title="End Call">${ICONS.endCall}</button>
+      </div>
+      <div id="hm-action-backdrop">
+        <div id="hm-action-sheet">
+          <div id="hm-action-title">Member Options</div>
+          <button class="hm-sheet-btn" id="hm-sheet-mute-btn" type="button">Mute in Call</button>
+          <button class="hm-sheet-btn hm-sheet-danger" id="hm-sheet-remove-btn" type="button">Remove from Call</button>
+          <button class="hm-sheet-btn hm-sheet-cancel" id="hm-sheet-cancel-btn" type="button">Cancel</button>
+        </div>
       </div>
     `;
     document.body.appendChild(overlay);
@@ -673,6 +1149,11 @@
     document.getElementById('hm-back-btn').addEventListener('click', (e) => {
       e.preventDefault();
       toggleOverlay(false);
+    });
+
+    document.getElementById('hm-min-btn').addEventListener('click', (e) => {
+      e.preventDefault();
+      setMinimized(true);
     });
 
     document.getElementById('hm-btn-cam').addEventListener('click', () => {
@@ -689,33 +1170,76 @@
       setTimeout(syncControlStates, 180);
     });
 
+    // 1st tap -> Loud Speaker, 2nd tap -> Quiet / Low volume
     document.getElementById('hm-btn-speaker').addEventListener('click', () => {
+      speakerUserToggled = true;
       speakerOn = !speakerOn;
-      const clickedReal = clickRealButton(['speaker', 'audio output', 'sound', 'volume', 'earpiece'], ['microphone', 'mic', 'mute mic']);
-      try {
-        if (window.Android && typeof window.Android.setSpeakerphoneOn === 'function') {
-          window.Android.setSpeakerphoneOn(speakerOn);
-        }
-      } catch (e) {}
-      if (!clickedReal) {
-        document.querySelectorAll('audio, video').forEach((m) => {
-          if (m.srcObject || m.src) {
-            m.muted = !speakerOn;
-            if (speakerOn) {
-              m.volume = 1.0;
-              m.play().catch(() => {});
-            }
-          }
-        });
-      }
+      applySpeakerOutputState(true);
       syncControlStates();
-      showToast(speakerOn ? 'Speaker On' : 'Speaker Muted');
+      showToast(speakerOn ? 'Speaker: Loud (High)' : 'Speaker: Quiet (Low)');
     });
 
     document.getElementById('hm-btn-end').addEventListener('click', () => {
       clickRealButton(['leave call', 'end call', 'hang up', 'leave', 'decline'], ['participant']);
+      setMinimized(false);
       toggleOverlay(false);
     });
+
+    const backdrop = document.getElementById('hm-action-backdrop');
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) closeTileActionMenu();
+    });
+    document.getElementById('hm-sheet-cancel-btn').addEventListener('click', closeTileActionMenu);
+    document.getElementById('hm-sheet-mute-btn').addEventListener('click', () => {
+      const p = currentActionParticipant;
+      closeTileActionMenu();
+      if (p) performTileAction(p, 'mute');
+    });
+    document.getElementById('hm-sheet-remove-btn').addEventListener('click', () => {
+      const p = currentActionParticipant;
+      closeTileActionMenu();
+      if (p) performTileAction(p, 'remove');
+    });
+  }
+
+  function setMinimized(min) {
+    closeTileActionMenu();
+    minimizedMode = min;
+    const overlay = document.getElementById('hm-call-overlay');
+    const miniBar = document.getElementById('hm-mini-bar');
+    if (min) {
+      overlayActive = false;
+      window.__hmOverlayActive = false;
+      if (overlay) overlay.style.display = 'none';
+      if (miniBar && isInCall()) {
+        miniBar.style.display = 'flex';
+        clampMiniBarPosition();
+      }
+      ensureMediaPlaying();
+      startAudioKeepAlive();
+      activateMediaSession();
+    } else {
+      if (miniBar) miniBar.style.display = 'none';
+      toggleOverlay(true);
+    }
+  }
+
+  function openTileActionMenu(participant) {
+    currentActionParticipant = participant;
+    const backdrop = document.getElementById('hm-action-backdrop');
+    const title = document.getElementById('hm-action-title');
+    const muteBtn = document.getElementById('hm-sheet-mute-btn');
+    if (!backdrop || !title || !muteBtn) return;
+
+    title.textContent = participant.name || 'Member';
+    muteBtn.textContent = participant.muted ? 'Unmute in Call' : 'Mute in Call';
+    backdrop.classList.add('hm-open');
+  }
+
+  function closeTileActionMenu() {
+    currentActionParticipant = null;
+    const backdrop = document.getElementById('hm-action-backdrop');
+    if (backdrop) backdrop.classList.remove('hm-open');
   }
 
   function findRealButton(keywords, excludeKeywords = []) {
@@ -723,6 +1247,7 @@
     for (const b of btns) {
       if (
         b.closest('#hm-call-overlay') ||
+        b.closest('#hm-mini-bar') ||
         b.id === 'hm-top-dots-btn' ||
         b.closest('[role="gridcell"]') ||
         b.closest('[role="listitem"]')
@@ -755,6 +1280,8 @@
   function syncControlStates() {
     const camBtn = document.getElementById('hm-btn-cam');
     const micBtn = document.getElementById('hm-btn-mic');
+    const miniMicBtn = document.getElementById('hm-mini-mic');
+    const miniSpkBtn = document.getElementById('hm-mini-spk');
     const spkBtn = document.getElementById('hm-btn-speaker');
 
     const realCam = findRealButton(['turn on camera', 'turn off camera', 'camera', 'video'], ['screen', 'participant']);
@@ -766,16 +1293,26 @@
     }
 
     const realMic = findRealButton(['mute microphone', 'unmute microphone', 'mute', 'unmute', 'microphone'], ['speaker', 'is muted', 'participant']);
-    if (micBtn && realMic) {
+    if (realMic) {
       const lbl = ((realMic.getAttribute('aria-label') || '') + ' ' + (realMic.getAttribute('title') || '')).toLowerCase();
       const micIsMuted = lbl.includes('unmute') || lbl.includes('turn on') || realMic.getAttribute('aria-pressed') === 'true';
-      micBtn.innerHTML = micIsMuted ? ICONS.micOff : ICONS.micOn;
-      micBtn.className = 'hm-ctrl-btn ' + (micIsMuted ? 'hm-btn-off' : 'hm-btn-on');
+      if (micBtn) {
+        micBtn.innerHTML = micIsMuted ? ICONS.micOff : ICONS.micOn;
+        micBtn.className = 'hm-ctrl-btn ' + (micIsMuted ? 'hm-btn-off' : 'hm-btn-on');
+      }
+      if (miniMicBtn) {
+        miniMicBtn.innerHTML = (micIsMuted ? ICONS.micOff : ICONS.micOn).replace('width="22" height="22"', 'width="15" height="15"');
+        miniMicBtn.classList.toggle('hm-mini-on', !micIsMuted);
+      }
     }
 
     if (spkBtn) {
-      spkBtn.innerHTML = speakerOn ? ICONS.speakerOn : ICONS.speakerOff;
+      spkBtn.innerHTML = speakerOn ? ICONS.speakerLoud : ICONS.speakerQuiet;
       spkBtn.className = 'hm-ctrl-btn ' + (speakerOn ? 'hm-btn-on' : 'hm-btn-off');
+    }
+    if (miniSpkBtn) {
+      miniSpkBtn.innerHTML = (speakerOn ? ICONS.speakerLoud : ICONS.speakerQuiet).replace('width="22" height="22"', 'width="15" height="15"');
+      miniSpkBtn.classList.toggle('hm-mini-on', speakerOn);
     }
   }
 
@@ -783,23 +1320,50 @@
     const href = location.href.toLowerCase();
     if (href.includes('/groupcall') || href.includes('/call')) return true;
     if (findRealButton(['leave call', 'end call', 'hang up'], ['participant'])) return true;
-    const hasMedia = document.querySelector('video, audio');
+    const hasMedia = document.querySelector('video:not(.hm-tile-video), audio');
     const hasMute = findRealButton(['mute', 'unmute', 'microphone'], ['participant']);
     return Boolean(hasMedia && hasMute);
   }
 
-  // Deep scan tile + all child elements for profile/background image
+  function getActiveVideoFromTile(tile) {
+    if (!tile) return { stream: null, mirrored: false };
+    const videos = tile.querySelectorAll('video');
+    for (const v of videos) {
+      const stream = v.srcObject;
+      if (!stream || typeof stream.getVideoTracks !== 'function') continue;
+      const tracks = stream.getVideoTracks();
+      const hasLiveTrack = tracks.some((t) => t.readyState === 'live' && t.enabled && !t.muted);
+      if (!hasLiveTrack) continue;
+
+      const style = getComputedStyle(v);
+      if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) <= 0.05) {
+        continue;
+      }
+      if (v.videoWidth > 0 && v.readyState >= 2) {
+        const transform = style.transform || '';
+        const mirrored = transform.includes('matrix(-1') || transform.includes('scaleX(-1)');
+        return { stream, mirrored };
+      }
+    }
+    return { stream: null, mirrored: false };
+  }
+
+  // Deep scan tile + all child elements for highest-res profile/background image
   function getBestTileImage(tile) {
     let bestUrl = '';
     let maxScore = -1;
 
     tile.querySelectorAll('img').forEach((im) => {
-      const src = getHighestResImgUrl(im);
+      let src = getHighestResImgUrl(im);
       if (!src) return;
       if (im.naturalWidth > 0 && im.naturalWidth < 28) return;
-      const area = (im.naturalWidth || 100) * (im.naturalHeight || 100);
-      if (area >= maxScore) {
-        maxScore = area;
+      const reactUrl = findHigherResFromReactProps(im);
+      if (reactUrl && scoreImageQuality(reactUrl, 0, 0) > scoreImageQuality(src, im.naturalWidth, im.naturalHeight)) {
+        src = reactUrl;
+      }
+      const score = scoreImageQuality(src, im.naturalWidth || 100, im.naturalHeight || 100);
+      if (score >= maxScore) {
+        maxScore = score;
         bestUrl = src;
       }
     });
@@ -837,24 +1401,26 @@
     const seenAvatarKeys = new Set();
     const processedTiles = [];
 
-    function addParticipant(rawName, avatar, muted, speaking, sourceTile) {
+    function addParticipant(rawName, avatar, muted, speaking, sourceTile, videoStream, videoMirrored) {
       const cleanName = normalizeName(rawName);
       const generic = isGenericName(cleanName);
 
       let bestAvatar = isValidProfileImgUrl(avatar) ? avatar : '';
-      if (!bestAvatar && !generic) {
-        bestAvatar = lookupCachedAvatar(cleanName);
+      const cachedAvatar = !generic ? lookupCachedAvatar(cleanName) : '';
+      if (cachedAvatar && (!bestAvatar || scoreImageQuality(cachedAvatar, 0, 0) > scoreImageQuality(bestAvatar, 0, 0))) {
+        bestAvatar = cachedAvatar;
       }
 
-      if (generic && !bestAvatar) return;
+      if (generic && !bestAvatar && !videoStream) return;
       if (generic && (rawName || '').toLowerCase().includes('connecting')) return;
 
       const displayName = generic ? 'Member' : cleanName;
       const avatarKey = getAvatarKey(bestAvatar);
       const nameKey = generic ? '' : displayName.toLowerCase();
-      const memberKey = nameKey || avatarKey;
+      const memberKey = nameKey || avatarKey || (videoStream ? 'vid-' + videoStream.id : '');
+      if (!memberKey) return;
 
-      if (memberKey && removedUntilMap.has(memberKey)) {
+      if (removedUntilMap.has(memberKey)) {
         if (removedUntilMap.get(memberKey) > now) return;
         removedUntilMap.delete(memberKey);
       }
@@ -864,7 +1430,12 @@
         if (existing) {
           if (existing.name === 'Member' && !generic) existing.name = displayName;
           if (muted) existing.muted = true;
+          if (speaking) existing.speaking = true;
           if (!existing.sourceTile && sourceTile) existing.sourceTile = sourceTile;
+          if (!existing.videoStream && videoStream) {
+            existing.videoStream = videoStream;
+            existing.videoMirrored = videoMirrored;
+          }
         }
         return;
       }
@@ -872,12 +1443,19 @@
       if (nameKey && seenNames.has(nameKey)) {
         const existing = participants.find((p) => p.name.toLowerCase() === nameKey);
         if (existing) {
-          if (!existing.avatar && bestAvatar) {
-            existing.avatar = bestAvatar;
-            if (avatarKey) seenAvatarKeys.add(avatarKey);
+          if (!existing.avatar || scoreImageQuality(bestAvatar, 0, 0) > scoreImageQuality(existing.avatar, 0, 0)) {
+            if (bestAvatar) {
+              existing.avatar = bestAvatar;
+              if (avatarKey) seenAvatarKeys.add(avatarKey);
+            }
           }
           if (muted) existing.muted = true;
+          if (speaking) existing.speaking = true;
           if (!existing.sourceTile && sourceTile) existing.sourceTile = sourceTile;
+          if (!existing.videoStream && videoStream) {
+            existing.videoStream = videoStream;
+            existing.videoMirrored = videoMirrored;
+          }
         }
         return;
       }
@@ -891,7 +1469,9 @@
         avatar: bestAvatar,
         muted: Boolean(muted),
         speaking: Boolean(speaking),
-        sourceTile: sourceTile || null
+        sourceTile: sourceTile || null,
+        videoStream: videoStream || null,
+        videoMirrored: Boolean(videoMirrored)
       });
     }
 
@@ -909,6 +1489,7 @@
       if (
         node.closest('#hm-call-overlay') ||
         node.closest('#hm-top-dots-btn') ||
+        node.closest('#hm-mini-bar') ||
         node.closest('[role="navigation"]')
       ) {
         return;
@@ -919,22 +1500,27 @@
 
       const tile =
         node.tagName === 'VIDEO'
-          ? node.closest('[role="gridcell"], [role="listitem"], div[aria-label], div')
+          ? (node.closest('[role="gridcell"], [role="listitem"]') ||
+             node.closest('div[aria-label]') ||
+             node.parentElement)
           : node;
       if (!tile) return;
 
       const rect = tile.getBoundingClientRect();
       if (rect.width < 40 || rect.height < 40) return;
 
-      if (tile.querySelectorAll('video').length > 1) return;
-      const distinctImgsInTile = new Set();
-      tile.querySelectorAll('img').forEach((im) => {
-        const src = getHighestResImgUrl(im);
-        if (src && (im.naturalWidth === 0 || im.naturalWidth >= 28)) {
-          distinctImgsInTile.add(getAvatarKey(src));
-        }
-      });
-      if (distinctImgsInTile.size > 1) return;
+      const isExplicitTile = tile.matches('[role="gridcell"], [role="listitem"]');
+      if (!isExplicitTile) {
+        if (tile.querySelectorAll('video').length > 1) return;
+        const distinctImgsInTile = new Set();
+        tile.querySelectorAll('img').forEach((im) => {
+          const src = getHighestResImgUrl(im);
+          if (src && (im.naturalWidth === 0 || im.naturalWidth >= 28)) {
+            distinctImgsInTile.add(getAvatarKey(src));
+          }
+        });
+        if (distinctImgsInTile.size > 1) return;
+      }
 
       if (processedTiles.some((pt) => pt.contains(tile) || tile.contains(pt))) {
         return;
@@ -967,7 +1553,8 @@
       }
 
       const imgUrl = getBestTileImage(tile);
-      const hasRealMedia = Boolean(imgUrl || (tile.querySelector('video') && !isGenericName(normalizeName(name))));
+      const vidInfo = getActiveVideoFromTile(tile);
+      const hasRealMedia = Boolean(imgUrl || vidInfo.stream || (tile.querySelector('video') && !isGenericName(normalizeName(name))));
       if (!hasRealMedia) return;
 
       processedTiles.push(tile);
@@ -979,26 +1566,32 @@
         lower.includes('speaking') ||
         lower.includes('talking');
 
-      addParticipant(name, imgUrl, isMuted, isSpeaking, tile);
+      addParticipant(name, imgUrl, isMuted, isSpeaking, tile, vidInfo.stream, vidInfo.mirrored);
     });
 
     if (participants.length === 0) {
       rootScope.querySelectorAll('img').forEach((im) => {
-        if (im.closest('#hm-call-overlay') || im.closest('#hm-top-dots-btn') || im.closest('[role="navigation"]')) return;
+        if (
+          im.closest('#hm-call-overlay') ||
+          im.closest('#hm-top-dots-btn') ||
+          im.closest('#hm-mini-bar') ||
+          im.closest('[role="navigation"]')
+        ) return;
         const src = getHighestResImgUrl(im);
         if (!src) return;
         if (im.naturalWidth > 0 && im.naturalWidth < 40) return;
         const alt = (im.alt || '').trim();
-        addParticipant(alt, src, false, false, im.closest('div'));
+        addParticipant(alt, src, false, false, im.closest('div'), null, false);
       });
     }
 
     return participants;
   }
 
-  function removeMemberFromCall(participant) {
+  function performTileAction(participant, actionType) {
     if (!participant) return;
-    showToast(`Removing ${participant.name}...`);
+    const isRemove = actionType === 'remove';
+    showToast(isRemove ? `Removing ${participant.name}...` : `${participant.muted ? 'Unmuting' : 'Muting'} ${participant.name}...`);
 
     let targetTile = participant.sourceTile;
     if (!targetTile || !document.body.contains(targetTile)) {
@@ -1012,54 +1605,79 @@
       return;
     }
 
-    ['pointerover', 'mouseover', 'mouseenter'].forEach((evtType) => {
+    ['pointerover', 'mouseover', 'mouseenter', 'pointermove'].forEach((evtType) => {
       targetTile.dispatchEvent(new MouseEvent(evtType, { bubbles: true, cancelable: true }));
     });
 
     setTimeout(() => {
       const tileButtons = targetTile.querySelectorAll('button, [role="button"]');
-      let actionBtn = null;
+      let directBtn = null;
+      let menuBtn = null;
 
       for (const b of tileButtons) {
         const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.innerText || '')).toLowerCase();
-        if (lbl.includes('remove') || lbl.includes('kick')) {
-          actionBtn = b;
+        if (isRemove && (lbl.includes('remove') || lbl.includes('kick'))) {
+          directBtn = b;
+          break;
+        }
+        if (!isRemove && (lbl.includes('mute') || lbl.includes('unmute')) && !lbl.includes('remove')) {
+          directBtn = b;
           break;
         }
         if (lbl.includes('more') || lbl.includes('options') || lbl.includes('actions') || lbl.includes('menu')) {
-          actionBtn = b;
+          menuBtn = b;
         }
       }
 
-      if (!actionBtn) {
+      if (directBtn) {
+        directBtn.click();
+        if (isRemove) {
+          removedUntilMap.set(participant.key, Date.now() + 8000);
+          lastRenderSignature = '';
+          renderGrid();
+          showToast(`Removed ${participant.name}`);
+        } else {
+          showToast(`${participant.muted ? 'Unmuted' : 'Muted'} ${participant.name}`);
+          setTimeout(() => { lastRenderSignature = ''; renderGrid(); }, 250);
+        }
+        return;
+      }
+
+      if (!menuBtn) {
         const listItems = document.querySelectorAll('[role="listitem"]');
         for (const li of listItems) {
           if (li.closest('#hm-call-overlay')) continue;
           if ((li.innerText || '').toLowerCase().includes(participant.name.toLowerCase())) {
-            const btn = li.querySelector('button, [role="button"]');
-            if (btn) {
-              actionBtn = btn;
-              break;
+            const btns = li.querySelectorAll('button, [role="button"]');
+            for (const btn of btns) {
+              const bLbl = ((btn.getAttribute('aria-label') || '') + ' ' + (btn.innerText || '')).toLowerCase();
+              if (!isRemove && (bLbl.includes('mute') || bLbl.includes('unmute'))) {
+                btn.click();
+                showToast(`${participant.muted ? 'Unmuted' : 'Muted'} ${participant.name}`);
+                return;
+              }
+              menuBtn = btn;
             }
+            if (menuBtn) break;
           }
         }
       }
 
-      if (!actionBtn) {
-        showToast('Remove option not available (Host only)');
+      if (!menuBtn) {
+        showToast(isRemove ? 'Remove option not available (Host only)' : 'Mute option not available (Host only)');
         return;
       }
 
-      actionBtn.click();
+      menuBtn.click();
 
       let attempts = 0;
       const pollMenu = setInterval(() => {
         attempts++;
-        const menuItems = document.querySelectorAll('[role="menuitem"], [role="menu"] button, [role="dialog"] button');
+        const menuItems = document.querySelectorAll('[role="menuitem"], [role="menu"] button, [role="menu"] [role="button"], [role="dialog"] button');
         for (const item of menuItems) {
           if (item.closest('#hm-call-overlay')) continue;
           const txt = ((item.innerText || '') + ' ' + (item.getAttribute('aria-label') || '')).toLowerCase();
-          if (txt.includes('remove') || txt.includes('kick')) {
+          if (isRemove && (txt.includes('remove') || txt.includes('kick'))) {
             clearInterval(pollMenu);
             item.click();
             removedUntilMap.set(participant.key, Date.now() + 8000);
@@ -1071,121 +1689,236 @@
               const confirmBtns = document.querySelectorAll('[role="dialog"] button, [role="dialog"] [role="button"]');
               for (const cb of confirmBtns) {
                 if (cb.closest('#hm-call-overlay')) continue;
-                const cTxt = (cb.innerText || '').toLowerCase().trim();
-                if (cTxt === 'remove' || cTxt === 'confirm' || cTxt === 'yes') {
+                const cTxt = ((cb.innerText || '') + ' ' + (cb.getAttribute('aria-label') || '')).toLowerCase().trim();
+                if (cTxt === 'remove' || cTxt.startsWith('remove ') || cTxt === 'confirm' || cTxt === 'yes') {
                   cb.click();
                   break;
                 }
               }
-            }, 200);
+            }, 220);
+            return;
+          }
+
+          if (!isRemove && (txt.includes('mute') || txt.includes('unmute')) && !txt.includes('remove')) {
+            clearInterval(pollMenu);
+            item.click();
+            showToast(`${participant.muted ? 'Unmuted' : 'Muted'} ${participant.name}`);
+            setTimeout(() => { lastRenderSignature = ''; renderGrid(); }, 250);
             return;
           }
         }
+
         if (attempts >= 8) {
           clearInterval(pollMenu);
-          showToast('Remove option not found in menu');
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+          showToast(isRemove ? 'Remove option not found in menu' : 'Mute option not available (Host only)');
         }
       }, 100);
-    }, 100);
+    }, 110);
+  }
+
+  function createTileElement(p) {
+    const tile = document.createElement('div');
+    tile.className = 'hm-tile';
+    tile.dataset.key = p.key;
+
+    tile.innerHTML = `
+      <video class="hm-tile-video" autoplay playsinline muted></video>
+      <div class="hm-tile-bg">
+        <img class="hm-tile-bg-img" alt="" decoding="sync" loading="eager">
+      </div>
+      <div class="hm-tile-scrim"></div>
+      <div class="hm-video-badge">LIVE</div>
+      <div class="hm-muted-badge" title="Muted">${ICONS.micOff.replace('width="22" height="22"', 'width="14" height="14"')}</div>
+      <div class="hm-tile-inner">
+        <div class="hm-avatar-box">
+          <div class="hm-avatar-wrap">
+            <div class="hm-avatar-circle">
+              <img class="hm-avatar-img" alt="" decoding="sync" loading="eager">
+              <span class="hm-avatar-initial"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="hm-tile-footer">
+        <div class="hm-tile-name"></div>
+        <button class="hm-tile-dots-btn" type="button" aria-label="Member options" title="Mute or Remove">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
+            <circle cx="5" cy="12" r="2.2"></circle>
+            <circle cx="12" cy="12" r="2.2"></circle>
+            <circle cx="19" cy="12" r="2.2"></circle>
+          </svg>
+        </button>
+      </div>
+    `;
+
+    const dotsBtn = tile.querySelector('.hm-tile-dots-btn');
+    if (dotsBtn) {
+      dotsBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (tile.__participant) {
+          openTileActionMenu(tile.__participant);
+        }
+      });
+    }
+
+    return tile;
+  }
+
+  function updateTileElement(tile, p) {
+    tile.__participant = p;
+    tile.classList.toggle('hm-speaking', Boolean(p.speaking));
+    tile.classList.toggle('hm-is-muted', Boolean(p.muted));
+    tile.classList.toggle('hm-has-video', Boolean(p.videoStream));
+
+    const nameEl = tile.querySelector('.hm-tile-name');
+    if (nameEl && nameEl.textContent !== p.name) {
+      nameEl.textContent = p.name;
+      nameEl.title = p.name;
+    }
+
+    // Update live video inside call box without flickering
+    const vidEl = tile.querySelector('.hm-tile-video');
+    if (vidEl) {
+      vidEl.muted = true;
+      vidEl.classList.toggle('hm-mirror', Boolean(p.videoMirrored));
+      if (p.videoStream) {
+        if (vidEl.srcObject !== p.videoStream) {
+          vidEl.srcObject = p.videoStream;
+        }
+        if (vidEl.paused) {
+          vidEl.play().catch(() => {});
+        }
+      } else if (vidEl.srcObject) {
+        vidEl.srcObject = null;
+      }
+    }
+
+    // Update 8K high-quality avatar & background
+    const urlInfo = buildHighResUrlInfo(p.avatar);
+    const bgWrap = tile.querySelector('.hm-tile-bg');
+    const bgImg = tile.querySelector('.hm-tile-bg-img');
+    const avImg = tile.querySelector('.hm-avatar-img');
+    const avInit = tile.querySelector('.hm-avatar-initial');
+
+    if (avInit) {
+      avInit.textContent = (p.name || 'M').charAt(0).toUpperCase();
+    }
+
+    if (urlInfo.primary) {
+      if (tile.dataset.avatarRaw !== urlInfo.fallback) {
+        tile.dataset.avatarRaw = urlInfo.fallback;
+
+        if (bgWrap) bgWrap.style.backgroundImage = `url("${urlInfo.primary.replace(/"/g, '%22')}")`;
+        if (bgImg) {
+          bgImg.style.display = 'block';
+          bgImg.onerror = () => {
+            if (urlInfo.fallback && bgImg.src !== urlInfo.fallback) {
+              bgImg.src = urlInfo.fallback;
+              if (bgWrap) bgWrap.style.backgroundImage = `url("${urlInfo.fallback.replace(/"/g, '%22')}")`;
+            } else {
+              bgImg.style.display = 'none';
+            }
+          };
+          bgImg.src = urlInfo.primary;
+        }
+
+        if (avImg && avInit) {
+          avImg.style.display = 'block';
+          avInit.style.display = 'none';
+          avImg.alt = p.name;
+          avImg.onerror = () => {
+            if (urlInfo.fallback && avImg.src !== urlInfo.fallback) {
+              avImg.src = urlInfo.fallback;
+            } else {
+              avImg.style.display = 'none';
+              avInit.style.display = 'block';
+            }
+          };
+          avImg.src = urlInfo.primary;
+        }
+      }
+    } else {
+      tile.dataset.avatarRaw = '';
+      if (bgWrap) bgWrap.style.backgroundImage = 'none';
+      if (bgImg) bgImg.style.display = 'none';
+      if (avImg) avImg.style.display = 'none';
+      if (avInit) avInit.style.display = 'block';
+    }
   }
 
   function renderGrid() {
+    const list = collectCallParticipants();
+    const total = list.length;
+
+    const miniText = document.getElementById('hm-mini-text');
+    if (miniText) {
+      miniText.textContent = total > 0 ? `Call Active (${total})` : 'Call Active';
+    }
+
     if (!overlayActive) return;
     const grid = document.getElementById('hm-grid');
     if (!grid) return;
 
-    const list = collectCallParticipants();
-    const sig = JSON.stringify(list.map((p) => [p.key, p.name, p.avatar, p.muted, p.speaking]));
+    const sig = JSON.stringify(
+      list.map((p) => [
+        p.key,
+        p.name,
+        p.avatar,
+        p.muted,
+        p.speaking,
+        p.videoStream ? p.videoStream.id : '',
+        p.videoMirrored
+      ])
+    );
     if (sig === lastRenderSignature) return;
     lastRenderSignature = sig;
 
-    const total = list.length;
     const headerTitle = document.getElementById('hm-header-title');
     const headerSub = document.getElementById('hm-header-sub');
-    if (headerTitle) {
-      headerTitle.textContent = 'Group Call Members';
-    }
-    if (headerSub) {
-      headerSub.textContent = total > 0 ? `${total} active in call` : 'Waiting for members...';
-    }
+    if (headerTitle) headerTitle.textContent = 'Group Call Members';
+    if (headerSub) headerSub.textContent = total > 0 ? `${total} active in call` : 'Waiting for members...';
 
-    const prevScrollTop = grid.scrollTop;
-    const frag = document.createDocumentFragment();
-
+    const existingEmpty = document.getElementById('hm-empty-state');
     if (total === 0) {
-      const empty = document.createElement('div');
-      empty.id = 'hm-empty-state';
-      empty.textContent = 'No other members have joined this call yet.';
-      frag.appendChild(empty);
-    } else {
-      list.forEach((p) => {
-        const tile = document.createElement('div');
-        tile.className = 'hm-tile' + (p.speaking ? ' hm-speaking' : '');
-
-        const safeName = escapeHtml(p.name);
-        const initial = escapeHtml((p.name || 'M').charAt(0).toUpperCase());
-        const safeUrl = p.avatar ? escapeHtml(p.avatar) : '';
-
-        tile.innerHTML = `
-          ${safeUrl ? `
-            <div class="hm-tile-bg" style="background-image: url(&quot;${safeUrl}&quot;);">
-              <img class="hm-tile-bg-img" src="${safeUrl}" alt="" decoding="async" loading="eager">
-            </div>
-          ` : ''}
-          <div class="hm-tile-scrim"></div>
-          ${p.muted ? `<div class="hm-muted-badge" title="Muted">${ICONS.micOff.replace('width="22" height="22"', 'width="14" height="14"')}</div>` : ''}
-          <div class="hm-tile-inner">
-            <div class="hm-avatar-box">
-              <div class="hm-avatar-wrap">
-                <div class="hm-avatar-circle">
-                  ${safeUrl ? `<img class="hm-avatar-img" src="${safeUrl}" alt="${safeName}" decoding="async" loading="eager">` : initial}
-                </div>
-              </div>
-            </div>
-          </div>
-          <div class="hm-tile-footer">
-            <div class="hm-tile-name" title="${safeName}">${safeName}</div>
-            <button class="hm-tile-dots-btn" type="button" aria-label="Remove ${safeName}" title="Remove from call">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
-                <circle cx="5" cy="12" r="2.2"></circle>
-                <circle cx="12" cy="12" r="2.2"></circle>
-                <circle cx="19" cy="12" r="2.2"></circle>
-              </svg>
-            </button>
-          </div>
-        `;
-
-        const bgImgEl = tile.querySelector('.hm-tile-bg-img');
-        if (bgImgEl) {
-          bgImgEl.addEventListener('error', () => {
-            bgImgEl.style.display = 'none';
-          }, { once: true });
-        }
-
-        const imgEl = tile.querySelector('.hm-avatar-img');
-        if (imgEl) {
-          imgEl.addEventListener('error', () => {
-            const circle = imgEl.parentElement;
-            if (circle) circle.textContent = p.name.charAt(0).toUpperCase();
-          }, { once: true });
-        }
-
-        const dotsBtn = tile.querySelector('.hm-tile-dots-btn');
-        if (dotsBtn) {
-          dotsBtn.addEventListener('click', (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            removeMemberFromCall(p);
-          });
-        }
-
-        frag.appendChild(tile);
-      });
+      grid.querySelectorAll('.hm-tile').forEach((t) => t.remove());
+      if (!existingEmpty) {
+        const empty = document.createElement('div');
+        empty.id = 'hm-empty-state';
+        empty.textContent = 'No other members have joined this call yet.';
+        grid.appendChild(empty);
+      }
+      return;
     }
 
-    grid.innerHTML = '';
-    grid.appendChild(frag);
-    grid.scrollTop = prevScrollTop;
+    if (existingEmpty) existingEmpty.remove();
+
+    const existingMap = new Map();
+    grid.querySelectorAll('.hm-tile').forEach((el) => {
+      existingMap.set(el.dataset.key, el);
+    });
+
+    const activeKeys = new Set(list.map((p) => p.key));
+    existingMap.forEach((el, key) => {
+      if (!activeKeys.has(key)) el.remove();
+    });
+
+    list.forEach((p, index) => {
+      let tile = existingMap.get(p.key);
+      if (!tile) {
+        tile = createTileElement(p);
+      }
+      updateTileElement(tile, p);
+
+      if (grid.children[index] !== tile) {
+        grid.insertBefore(tile, grid.children[index] || null);
+        const vid = tile.querySelector('.hm-tile-video');
+        if (vid && p.videoStream && vid.paused) {
+          vid.play().catch(() => {});
+        }
+      }
+    });
   }
 
   function scheduleRender() {
@@ -1193,7 +1926,7 @@
     renderTimer = setTimeout(() => {
       renderTimer = null;
       harvestAvatars();
-      if (overlayActive) {
+      if (overlayActive || minimizedMode) {
         renderGrid();
         syncControlStates();
       }
@@ -1201,15 +1934,24 @@
   }
 
   function toggleOverlay(show) {
+    if (!show) closeTileActionMenu();
     overlayActive = show;
     window.__hmOverlayActive = show;
+    if (show) minimizedMode = false;
+
     const overlay = document.getElementById('hm-call-overlay');
+    const miniBar = document.getElementById('hm-mini-bar');
     const btn = document.getElementById('hm-top-dots-btn');
+
     if (overlay) overlay.style.display = show ? 'flex' : 'none';
+    if (miniBar && show) miniBar.style.display = 'none';
     if (btn) btn.classList.toggle('hm-active', show);
+
     if (show) {
       lastRenderSignature = '';
       ensureMediaPlaying();
+      startAudioKeepAlive();
+      activateMediaSession();
       harvestAvatars();
       renderGrid();
       syncControlStates();
@@ -1221,31 +1963,50 @@
   function tick() {
     injectStyles();
     createOverlayElements();
+    installBackgroundCallGuard();
     harvestAvatars();
 
     const inCall = isInCall();
     const btn = document.getElementById('hm-top-dots-btn');
+    const miniBar = document.getElementById('hm-mini-bar');
+
     if (btn) {
       btn.style.display = inCall ? 'flex' : 'none';
     }
     if (inCall) {
       ensureMediaPlaying();
+      activateMediaSession();
+      if (minimizedMode && miniBar) {
+        miniBar.style.display = 'flex';
+      }
+    } else {
+      if (minimizedMode) {
+        minimizedMode = false;
+        if (miniBar) miniBar.style.display = 'none';
+      }
+      if (overlayActive) {
+        toggleOverlay(false);
+      }
     }
-    if (!inCall && overlayActive) {
-      toggleOverlay(false);
-    }
-    if (overlayActive) {
+
+    if (overlayActive || minimizedMode) {
       renderGrid();
       syncControlStates();
     }
   }
 
-  setInterval(tick, 900);
+  setInterval(tick, 750);
 
   const observer = new MutationObserver((mutations) => {
     const hasExternalChange = mutations.some((m) => {
       const target = m.target;
-      return !(target && target.closest && (target.closest('#hm-call-overlay') || target.closest('#hm-top-dots-btn')));
+      return !(
+        target &&
+        target.closest &&
+        (target.closest('#hm-call-overlay') ||
+          target.closest('#hm-top-dots-btn') ||
+          target.closest('#hm-mini-bar'))
+      );
     });
     if (hasExternalChange) {
       scheduleRender();
