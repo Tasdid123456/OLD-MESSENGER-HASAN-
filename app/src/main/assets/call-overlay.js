@@ -16,6 +16,7 @@
 
   const avatarCache = new Map(); // name -> { url, score }
   const removedUntilMap = new Map();
+  const reactAvatarWeakMap = new WeakMap(); // img -> { src, url }
   let overlayActive = false;
   let minimizedMode = false;
   let lastRenderSignature = '';
@@ -27,6 +28,9 @@
   let keepAliveStarted = false;
   let visibilityGuarded = false;
   let currentActionParticipant = null;
+  let cachedGroupName = '';
+  let lastThreadKey = '';
+  let autoOpenedPeopleDrawer = false;
 
   function showToast(msg) {
     const el = document.getElementById('hm-toast');
@@ -135,12 +139,15 @@
   function activateMediaSession() {
     try {
       if ('mediaSession' in navigator) {
-        if (window.MediaMetadata && !navigator.mediaSession.metadata) {
-          navigator.mediaSession.metadata = new MediaMetadata({
-            title: 'Group Voice/Video Call',
-            artist: 'Messenger Call Active',
-            album: 'Active Call'
-          });
+        const gName = cachedGroupName || 'Group Voice/Video Call';
+        if (window.MediaMetadata) {
+          if (!navigator.mediaSession.metadata || navigator.mediaSession.metadata.title !== gName) {
+            navigator.mediaSession.metadata = new MediaMetadata({
+              title: gName,
+              artist: 'Messenger Call Active',
+              album: 'Active Call'
+            });
+          }
         }
         navigator.mediaSession.playbackState = 'playing';
       }
@@ -204,7 +211,12 @@
 
   function isValidProfileImgUrl(url) {
     if (!url || typeof url !== 'string') return false;
-    if (!url.startsWith('http://') && !url.startsWith('https://') && !url.startsWith('data:image/')) {
+    if (
+      !url.startsWith('http://') &&
+      !url.startsWith('https://') &&
+      !url.startsWith('data:image/') &&
+      !url.startsWith('blob:')
+    ) {
       return false;
     }
     if (url.startsWith('data:image/svg+xml')) return false;
@@ -221,7 +233,8 @@
       url.includes('scontent') ||
       url.includes('graph.facebook.com') ||
       url.includes('fbsbx.com') ||
-      url.startsWith('data:image/')
+      url.startsWith('data:image/') ||
+      url.startsWith('blob:')
     );
   }
 
@@ -325,6 +338,8 @@
       .replace(/\s+/g, ' ')
       .split(',')[0]
       .split('\n')[0]
+      .replace(/^(actions|more options|options|menu)\s+for\s+/i, '')
+      .replace(/\((you|host|co-host|muted)\)/gi, '')
       .replace(/\b(is speaking|is talking|is muted|muted|unmuted|video is off|camera off|pin|unpin|more options|actions for)\b/gi, '')
       .replace(/'s\s*(video|camera|audio|screen)$/i, '')
       .trim();
@@ -334,11 +349,14 @@
     if (!name) return true;
     const lower = name.toLowerCase().trim();
     const blockedExact = [
-      'participant', 'video', 'call', 'group call', 'messenger',
+      'participant', 'participants', 'video', 'call', 'group call', 'messenger',
       'connecting', 'connecting...', 'are you speaking?', 'are you speaking',
       'calling', 'calling...', 'ringing', 'ringing...', 'waiting', 'waiting...',
       'joining', 'joining...', 'reconnecting', 'reconnecting...', 'you', 'me',
-      'toggle call grid', 'more options'
+      'toggle call grid', 'more options', 'people', 'in call', 'invited',
+      'add people', 'invite people', 'copy link', 'share link', 'host', 'co-host',
+      'speaking', 'muted', 'presenting', 'sharing screen',
+      'মানুষ', 'অংশগ্রহণকারী', 'সদস্য'
     ];
     if (blockedExact.includes(lower)) return true;
     if (
@@ -346,12 +364,181 @@
       lower.includes('are you speaking') ||
       lower.includes('participants') ||
       lower.includes('waiting for') ||
+      lower.includes('waiting to join') ||
       lower.includes('call controls') ||
+      lower.includes('add people') ||
+      lower.includes('invite people') ||
+      lower.includes('copy link') ||
+      lower.includes('no one else') ||
+      lower.startsWith('in call') ||
+      /^\+\d+/.test(lower) ||
       lower.length < 2
     ) {
       return true;
     }
     return false;
+  }
+
+  function cleanGroupTitle(raw) {
+    if (!raw) return '';
+    return raw
+      .replace(/\s+/g, ' ')
+      .replace(/^\(\d+\+?\)\s*/, '')
+      .replace(/\s*[|\-–•]\s*(Messenger|Facebook)$/i, '')
+      .replace(/^(Messenger|Facebook)\s*[|\-–•]\s*/i, '')
+      .replace(/^(Conversation titled|Conversation with|Chat with|Group call with|Video call with|Audio call with|Voice call with|Call with|Active call with)\s+/i, '')
+      .trim();
+  }
+
+  function isValidGroupName(name) {
+    if (!name) return false;
+    const clean = cleanGroupTitle(name);
+    if (!clean || clean.length < 1 || clean.length > 90) return false;
+    const lower = clean.toLowerCase();
+    const blocked = [
+      'messenger', 'facebook', 'group call', 'group call members', 'call',
+      'video call', 'audio call', 'voice call', 'incoming call',
+      'calling', 'calling...', 'ringing', 'ringing...', 'connecting', 'connecting...',
+      'reconnecting', 'waiting', 'people', 'participants', 'in call', 'in this call',
+      'chats', 'chat', 'messages', 'notifications', 'menu', 'settings',
+      'search', 'search messenger', 'more options', "you're in a call",
+      'are you speaking?', 'are you speaking', 'toggle call grid',
+      'end call', 'leave call', 'mute', 'unmute', 'close', 'minimize', 'maximize',
+      'hd', 'live', 'active', 'active now'
+    ];
+    if (blocked.includes(lower)) return false;
+    if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(lower)) return false;
+    if (/^\d+\s*(active|people|participants|members)/i.test(lower)) return false;
+    if (lower.includes('are you speaking') || lower.includes('waiting for') || lower.includes('no one else')) return false;
+    return true;
+  }
+
+  function findCallRoot() {
+    const dialogs = Array.from(document.querySelectorAll('[role="dialog"]'));
+    for (const d of dialogs) {
+      if (d.closest('#hm-call-overlay')) continue;
+      const btns = Array.from(d.querySelectorAll('button, [role="button"]'));
+      const hasCallBtn = btns.some((b) => {
+        const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.innerText || '')).toLowerCase();
+        return lbl.includes('leave call') || lbl.includes('end call') || lbl.includes('hang up') || lbl.includes('কল ছাড়ুন') || lbl.includes('কল শেষ');
+      });
+      if (hasCallBtn || d.querySelector('video')) {
+        return d;
+      }
+    }
+    const main = document.querySelector('[role="main"]');
+    if (main) {
+      const btns = Array.from(main.querySelectorAll('button, [role="button"]'));
+      const hasCallBtn = btns.some((b) => {
+        const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.innerText || '')).toLowerCase();
+        return lbl.includes('leave call') || lbl.includes('end call') || lbl.includes('hang up') || lbl.includes('কল ছাড়ুন') || lbl.includes('কল শেষ');
+      });
+      if (hasCallBtn || main.querySelector('video')) {
+        return main;
+      }
+    }
+    return document.body;
+  }
+
+  function detectGroupName() {
+    const threadMatch = location.pathname.match(/\/(?:t|groupcall|call)\/([^/?#]+)/i);
+    const threadKey = threadMatch ? threadMatch[1] : location.pathname;
+    if (threadKey && threadKey !== lastThreadKey) {
+      if (location.pathname.includes('/t/') && lastThreadKey) {
+        cachedGroupName = '';
+      }
+      lastThreadKey = threadKey;
+    }
+
+    const candidates = [];
+    const callRoot = findCallRoot();
+
+    // 1. Call root aria-label (e.g., "Video call with Group Name")
+    if (callRoot && callRoot !== document.body) {
+      const aria = callRoot.getAttribute('aria-label') || '';
+      if (aria) candidates.push(aria);
+    }
+
+    // 2. Main thread aria-label & heading (preserves exact Messenger group name)
+    const main = document.querySelector('[role="main"]');
+    if (main) {
+      const mainAria = main.getAttribute('aria-label') || '';
+      if (mainAria) candidates.push(mainAria);
+
+      const mainHeadings = main.querySelectorAll('h1, h2, [role="heading"], a[href*="/t/"] span');
+      for (const mh of mainHeadings) {
+        if (
+          mh.closest('#hm-call-overlay') ||
+          mh.closest('[role="gridcell"]') ||
+          mh.closest('[role="listitem"]') ||
+          mh.closest('[role="navigation"]')
+        ) {
+          continue;
+        }
+        const rect = mh.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0 && rect.top < 170) {
+          const txt = (mh.innerText || mh.textContent || '').trim();
+          if (txt) candidates.push(txt);
+        }
+      }
+    }
+
+    // 3. Top headings inside active call UI
+    if (callRoot) {
+      const headings = callRoot.querySelectorAll('h1, h2, h3, [role="heading"]');
+      for (const h of headings) {
+        if (
+          h.closest('#hm-call-overlay') ||
+          h.closest('[role="gridcell"]') ||
+          h.closest('[role="listitem"]') ||
+          h.closest('button, [role="button"]') ||
+          h.closest('[role="navigation"]')
+        ) {
+          continue;
+        }
+        const rect = h.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0 && rect.top < 240) {
+          const txt = (h.innerText || h.textContent || '').trim();
+          if (txt) candidates.push(txt);
+        }
+      }
+    }
+
+    // 4. Document title (e.g., "Group Name | Messenger")
+    if (document.title) {
+      candidates.push(document.title);
+    }
+
+    // 5. Fallback: top-bar span[dir="auto"] inside callRoot (in case Messenger doesn't use h1/h2 in groupcall)
+    if (callRoot) {
+      const spans = callRoot.querySelectorAll('span[dir="auto"]');
+      for (const sp of spans) {
+        if (
+          sp.closest('#hm-call-overlay') ||
+          sp.closest('[role="gridcell"]') ||
+          sp.closest('[role="listitem"]') ||
+          sp.closest('button, [role="button"]') ||
+          sp.closest('[role="navigation"]')
+        ) {
+          continue;
+        }
+        const rect = sp.getBoundingClientRect();
+        if (rect.width > 20 && rect.height > 12 && rect.height < 48 && rect.top >= 0 && rect.top < 110) {
+          const txt = (sp.innerText || sp.textContent || '').trim();
+          if (txt) candidates.push(txt);
+        }
+      }
+    }
+
+    for (const raw of candidates) {
+      const cleaned = cleanGroupTitle(raw);
+      if (isValidGroupName(cleaned)) {
+        cachedGroupName = cleaned;
+        return cleaned;
+      }
+    }
+
+    return cachedGroupName || 'Group Call';
   }
 
   function extractBgUrl(el) {
@@ -393,30 +580,37 @@
   }
 
   function findHigherResFromReactProps(el) {
+    const srcNow = el.currentSrc || el.src || '';
+    const cached = reactAvatarWeakMap.get(el);
+    if (cached && cached.src === srcNow) {
+      return cached.url;
+    }
+
+    let found = '';
     try {
       const key = Object.keys(el).find((k) => k.startsWith('__reactProps$') || k.startsWith('__reactFiber$'));
-      if (!key) return '';
-      let found = '';
-      const visited = new Set();
-      function scan(obj, depth) {
-        if (!obj || typeof obj !== 'object' || depth > 3 || visited.has(obj)) return;
-        visited.add(obj);
-        for (const k of Object.keys(obj)) {
-          const val = obj[k];
-          if (typeof val === 'string' && isValidProfileImgUrl(val)) {
-            if (!found || scoreImageQuality(val, 0, 0) > scoreImageQuality(found, 0, 0)) {
-              found = val;
+      if (key) {
+        const visited = new Set();
+        function scan(obj, depth) {
+          if (!obj || typeof obj !== 'object' || depth > 3 || visited.has(obj)) return;
+          visited.add(obj);
+          for (const k of Object.keys(obj)) {
+            const val = obj[k];
+            if (typeof val === 'string' && isValidProfileImgUrl(val)) {
+              if (!found || scoreImageQuality(val, 0, 0) > scoreImageQuality(found, 0, 0)) {
+                found = val;
+              }
+            } else if (val && typeof val === 'object' && depth < 3) {
+              scan(val, depth + 1);
             }
-          } else if (val && typeof val === 'object' && depth < 3) {
-            scan(val, depth + 1);
           }
         }
+        scan(el[key], 0);
       }
-      scan(el[key], 0);
-      return found;
-    } catch (e) {
-      return '';
-    }
+    } catch (e) {}
+
+    reactAvatarWeakMap.set(el, { src: srcNow, url: found });
+    return found;
   }
 
   function harvestAvatars() {
@@ -425,7 +619,7 @@
       if (img.closest('#hm-call-overlay') || img.closest('#hm-top-dots-btn') || img.closest('#hm-mini-bar')) return;
       let src = getHighestResImgUrl(img);
       if (!src) return;
-      if (img.naturalWidth > 0 && img.naturalWidth < 28) return;
+      if (img.naturalWidth > 0 && img.naturalWidth < 24) return;
 
       const reactUrl = findHigherResFromReactProps(img);
       if (reactUrl && scoreImageQuality(reactUrl, 0, 0) > scoreImageQuality(src, img.naturalWidth, img.naturalHeight)) {
@@ -535,6 +729,9 @@
         white-space: nowrap;
         cursor: pointer;
         padding-right: 2px;
+        max-width: 150px;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
       .hm-mini-icon-btn {
         width: 30px;
@@ -578,7 +775,7 @@
       #hm-top-header {
         position: relative;
         flex: 0 0 auto;
-        height: 60px;
+        min-height: 60px;
         padding: 10px 64px 10px 12px;
         display: flex;
         align-items: center;
@@ -607,14 +804,17 @@
       #hm-header-text {
         display: flex;
         flex-direction: column;
+        align-items: flex-start;
+        text-align: left;
         min-width: 0;
         flex: 1;
       }
       #hm-header-title {
+        width: 100%;
         color: #ffffff;
         font-size: 16px;
         font-weight: 700;
-        line-height: 1.2;
+        line-height: 1.25;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -626,8 +826,9 @@
         margin-top: 2px;
       }
 
+      /* Smooth vertical scroll container for 50+ participants */
       #hm-grid {
-        flex: 1 1 auto;
+        flex: 1 1 0%;
         min-height: 0;
         width: 100%;
         box-sizing: border-box;
@@ -637,7 +838,7 @@
         grid-auto-rows: max-content;
         gap: 10px;
         align-content: start;
-        overflow-y: auto;
+        overflow-y: scroll;
         overflow-x: hidden;
         overscroll-behavior: contain;
         -webkit-overflow-scrolling: touch;
@@ -666,8 +867,7 @@
       .hm-tile {
         position: relative;
         width: 100%;
-        height: 0;
-        padding-bottom: 118%;
+        height: auto;
         border-radius: 16px;
         overflow: hidden;
         background: linear-gradient(155deg, #1d2331 0%, #10141d 100%);
@@ -675,6 +875,12 @@
         box-shadow: 0 6px 16px rgba(0, 0, 0, 0.48);
         box-sizing: border-box;
         isolation: isolate;
+      }
+      .hm-tile::before {
+        content: "";
+        display: block;
+        width: 100%;
+        padding-top: 118%;
       }
       .hm-tile.hm-speaking {
         border: 2px solid #28c76f;
@@ -705,16 +911,13 @@
         transform: scaleX(-1);
       }
 
-      /* Ultra-crisp 8K-ready high-quality background profile rendering */
+      /* High-quality background profile rendering */
       .hm-tile-bg {
         position: absolute;
         inset: 0;
         z-index: 0;
         overflow: hidden;
         pointer-events: none;
-        background-size: cover;
-        background-position: center;
-        transform: translateZ(0);
       }
       .hm-tile-bg-img {
         width: 100%;
@@ -724,7 +927,6 @@
         display: block;
         filter: brightness(0.76) contrast(1.08) saturate(1.1);
         image-rendering: -webkit-optimize-contrast;
-        image-rendering: high-quality;
         backface-visibility: hidden;
       }
       .hm-tile-scrim {
@@ -781,9 +983,7 @@
         object-fit: cover;
         display: block;
         image-rendering: -webkit-optimize-contrast;
-        image-rendering: high-quality;
         backface-visibility: hidden;
-        transform: translateZ(0);
       }
 
       .hm-tile-footer {
@@ -1118,7 +1318,7 @@
           </svg>
         </button>
         <div id="hm-header-text">
-          <div id="hm-header-title">Group Call Members</div>
+          <div id="hm-header-title">Group Call</div>
           <div id="hm-header-sub">0 active in call</div>
         </div>
         <button class="hm-hdr-btn" id="hm-min-btn" aria-label="Minimize Call List" title="Minimize">
@@ -1146,6 +1346,14 @@
     `;
     document.body.appendChild(overlay);
 
+    // Ensure background Messenger handlers cannot block vertical scroll on 50+ profiles
+    const gridEl = document.getElementById('hm-grid');
+    if (gridEl) {
+      gridEl.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: true });
+      gridEl.addEventListener('touchmove', (e) => e.stopPropagation(), { passive: true });
+      gridEl.addEventListener('wheel', (e) => e.stopPropagation(), { passive: true });
+    }
+
     document.getElementById('hm-back-btn').addEventListener('click', (e) => {
       e.preventDefault();
       toggleOverlay(false);
@@ -1158,14 +1366,14 @@
 
     document.getElementById('hm-btn-cam').addEventListener('click', () => {
       ensureMediaPlaying();
-      const clicked = clickRealButton(['turn on camera', 'turn off camera', 'camera', 'video'], ['screen', 'participant']);
+      const clicked = clickRealButton(['turn on camera', 'turn off camera', 'camera', 'video', 'ক্যামেরা', 'ভিডিও'], ['screen', 'participant']);
       showToast(clicked ? 'Camera toggled' : 'Camera button not found');
       setTimeout(syncControlStates, 180);
     });
 
     document.getElementById('hm-btn-mic').addEventListener('click', () => {
       ensureMediaPlaying();
-      const clicked = clickRealButton(['mute microphone', 'unmute microphone', 'mute', 'unmute', 'microphone'], ['speaker', 'is muted', 'participant']);
+      const clicked = clickRealButton(['mute microphone', 'unmute microphone', 'mute', 'unmute', 'microphone', 'মিউট', 'আনমিউট', 'মাইক্রোফোন'], ['speaker', 'is muted', 'participant']);
       showToast(clicked ? 'Microphone toggled' : 'Mic button not found');
       setTimeout(syncControlStates, 180);
     });
@@ -1180,7 +1388,7 @@
     });
 
     document.getElementById('hm-btn-end').addEventListener('click', () => {
-      clickRealButton(['leave call', 'end call', 'hang up', 'leave', 'decline'], ['participant']);
+      clickRealButton(['leave call', 'end call', 'hang up', 'leave', 'decline', 'কল ছাড়ুন', 'কল শেষ', 'কল কাটুন'], ['participant']);
       setMinimized(false);
       toggleOverlay(false);
     });
@@ -1277,6 +1485,46 @@
     return false;
   }
 
+  // Open Messenger's People/Participants drawer once when viewing overlay so all 50+ callers render into DOM
+  function ensureMessengerParticipantsVisible() {
+    if (autoOpenedPeopleDrawer) return;
+    const existingListItems = Array.from(document.querySelectorAll('[role="listitem"]')).filter((li) => {
+      if (
+        li.closest('#hm-call-overlay') ||
+        li.closest('[role="navigation"]') ||
+        li.closest('[aria-label="Chats" i]') ||
+        li.querySelector('a[href*="/t/"], a[href*="/messages/t/"]')
+      ) {
+        return false;
+      }
+      const r = li.getBoundingClientRect();
+      return r.width > 20 && r.height > 20;
+    });
+    if (existingListItems.length > 0) {
+      autoOpenedPeopleDrawer = true;
+      return;
+    }
+
+    const peopleBtn = findRealButton(
+      ['show participants', 'view participants', 'call participants', 'show people', 'view people', 'participants', 'people', 'অংশগ্রহণকারী', 'মানুষ'],
+      ['add people', 'invite', 'remove', 'mute', 'share', 'more options']
+    );
+    if (peopleBtn) {
+      const pressed = peopleBtn.getAttribute('aria-pressed');
+      const expanded = peopleBtn.getAttribute('aria-expanded');
+      if (pressed !== 'true' && expanded !== 'true') {
+        autoOpenedPeopleDrawer = true;
+        peopleBtn.click();
+        setTimeout(() => {
+          lastRenderSignature = '';
+          renderGrid();
+        }, 400);
+      } else {
+        autoOpenedPeopleDrawer = true;
+      }
+    }
+  }
+
   function syncControlStates() {
     const camBtn = document.getElementById('hm-btn-cam');
     const micBtn = document.getElementById('hm-btn-mic');
@@ -1284,7 +1532,7 @@
     const miniSpkBtn = document.getElementById('hm-mini-spk');
     const spkBtn = document.getElementById('hm-btn-speaker');
 
-    const realCam = findRealButton(['turn on camera', 'turn off camera', 'camera', 'video'], ['screen', 'participant']);
+    const realCam = findRealButton(['turn on camera', 'turn off camera', 'camera', 'video', 'ক্যামেরা', 'ভিডিও'], ['screen', 'participant']);
     if (camBtn && realCam) {
       const lbl = ((realCam.getAttribute('aria-label') || '') + ' ' + (realCam.getAttribute('title') || '')).toLowerCase();
       const camIsOff = lbl.includes('turn on') || lbl.includes('enable') || realCam.getAttribute('aria-pressed') === 'false';
@@ -1292,7 +1540,7 @@
       camBtn.className = 'hm-ctrl-btn ' + (camIsOff ? 'hm-btn-off' : 'hm-btn-on');
     }
 
-    const realMic = findRealButton(['mute microphone', 'unmute microphone', 'mute', 'unmute', 'microphone'], ['speaker', 'is muted', 'participant']);
+    const realMic = findRealButton(['mute microphone', 'unmute microphone', 'mute', 'unmute', 'microphone', 'মিউট', 'আনমিউট', 'মাইক্রোফোন'], ['speaker', 'is muted', 'participant']);
     if (realMic) {
       const lbl = ((realMic.getAttribute('aria-label') || '') + ' ' + (realMic.getAttribute('title') || '')).toLowerCase();
       const micIsMuted = lbl.includes('unmute') || lbl.includes('turn on') || realMic.getAttribute('aria-pressed') === 'true';
@@ -1319,9 +1567,9 @@
   function isInCall() {
     const href = location.href.toLowerCase();
     if (href.includes('/groupcall') || href.includes('/call')) return true;
-    if (findRealButton(['leave call', 'end call', 'hang up'], ['participant'])) return true;
+    if (findRealButton(['leave call', 'end call', 'hang up', 'কল ছাড়ুন', 'কল শেষ', 'কল কাটুন'], ['participant'])) return true;
     const hasMedia = document.querySelector('video:not(.hm-tile-video), audio');
-    const hasMute = findRealButton(['mute', 'unmute', 'microphone'], ['participant']);
+    const hasMute = findRealButton(['mute', 'unmute', 'microphone', 'মিউট', 'মাইক্রোফোন'], ['participant']);
     return Boolean(hasMedia && hasMute);
   }
 
@@ -1356,7 +1604,7 @@
     tile.querySelectorAll('img').forEach((im) => {
       let src = getHighestResImgUrl(im);
       if (!src) return;
-      if (im.naturalWidth > 0 && im.naturalWidth < 28) return;
+      if (im.naturalWidth > 0 && im.naturalWidth < 24) return;
       const reactUrl = findHigherResFromReactProps(im);
       if (reactUrl && scoreImageQuality(reactUrl, 0, 0) > scoreImageQuality(src, im.naturalWidth, im.naturalHeight)) {
         src = reactUrl;
@@ -1381,7 +1629,7 @@
     }
 
     if (!bestUrl) {
-      const bgNodes = tile.querySelectorAll('[style*="background-image"], div, span');
+      const bgNodes = tile.querySelectorAll('[style*="background-image"]');
       for (const el of bgNodes) {
         const bg = extractBgUrl(el);
         if (isValidProfileImgUrl(bg)) {
@@ -1392,6 +1640,32 @@
     }
 
     return bestUrl;
+  }
+
+  function extractNameFromTile(tile) {
+    const rawLabel = (tile.getAttribute('aria-label') || '').trim();
+    if (rawLabel && rawLabel.length <= 80 && !isGenericName(normalizeName(rawLabel))) {
+      return rawLabel;
+    }
+
+    const altImg = tile.querySelector('img[alt]');
+    if (altImg && altImg.alt && !isGenericName(normalizeName(altImg.alt))) {
+      return altImg.alt.trim();
+    }
+
+    const lines = (tile.innerText || '')
+      .split('\n')
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 2 && s.length <= 70);
+
+    for (const line of lines) {
+      const cleaned = normalizeName(line);
+      if (cleaned && !isGenericName(cleaned)) {
+        return line;
+      }
+    }
+
+    return rawLabel || lines[0] || '';
   }
 
   function collectCallParticipants() {
@@ -1425,10 +1699,14 @@
         removedUntilMap.delete(memberKey);
       }
 
-      if (avatarKey && seenAvatarKeys.has(avatarKey)) {
-        const existing = participants.find((p) => getAvatarKey(p.avatar) === avatarKey);
+      // Deduplicate by name first so 50 distinct named callers are never merged even if sharing default avatar
+      if (nameKey && seenNames.has(nameKey)) {
+        const existing = participants.find((p) => p.name.toLowerCase() === nameKey);
         if (existing) {
-          if (existing.name === 'Member' && !generic) existing.name = displayName;
+          if (bestAvatar && (!existing.avatar || scoreImageQuality(bestAvatar, 0, 0) > scoreImageQuality(existing.avatar, 0, 0))) {
+            existing.avatar = bestAvatar;
+            if (avatarKey) seenAvatarKeys.add(avatarKey);
+          }
           if (muted) existing.muted = true;
           if (speaking) existing.speaking = true;
           if (!existing.sourceTile && sourceTile) existing.sourceTile = sourceTile;
@@ -1440,15 +1718,10 @@
         return;
       }
 
-      if (nameKey && seenNames.has(nameKey)) {
-        const existing = participants.find((p) => p.name.toLowerCase() === nameKey);
+      // Only merge by avatarKey if one of them has a generic/unknown name
+      if (generic && avatarKey && seenAvatarKeys.has(avatarKey)) {
+        const existing = participants.find((p) => getAvatarKey(p.avatar) === avatarKey);
         if (existing) {
-          if (!existing.avatar || scoreImageQuality(bestAvatar, 0, 0) > scoreImageQuality(existing.avatar, 0, 0)) {
-            if (bestAvatar) {
-              existing.avatar = bestAvatar;
-              if (avatarKey) seenAvatarKeys.add(avatarKey);
-            }
-          }
           if (muted) existing.muted = true;
           if (speaking) existing.speaking = true;
           if (!existing.sourceTile && sourceTile) existing.sourceTile = sourceTile;
@@ -1456,8 +1729,25 @@
             existing.videoStream = videoStream;
             existing.videoMirrored = videoMirrored;
           }
+          return;
         }
-        return;
+      }
+
+      if (!generic && avatarKey && seenAvatarKeys.has(avatarKey)) {
+        const genericExisting = participants.find((p) => p.name === 'Member' && getAvatarKey(p.avatar) === avatarKey);
+        if (genericExisting) {
+          genericExisting.name = displayName;
+          genericExisting.key = nameKey;
+          seenNames.add(nameKey);
+          if (muted) genericExisting.muted = true;
+          if (speaking) genericExisting.speaking = true;
+          if (sourceTile) genericExisting.sourceTile = sourceTile;
+          if (!genericExisting.videoStream && videoStream) {
+            genericExisting.videoStream = videoStream;
+            genericExisting.videoMirrored = videoMirrored;
+          }
+          return;
+        }
       }
 
       if (nameKey) seenNames.add(nameKey);
@@ -1475,108 +1765,124 @@
       });
     }
 
-    const callDialog = document.querySelector('[role="dialog"]');
-    const rootScope =
-      callDialog && callDialog.querySelector('video, [aria-label*="call" i], [aria-label*="mute" i]')
-        ? callDialog
-        : document.querySelector('[role="main"]') || document.body;
+    const callRoot = findCallRoot();
 
-    const candidates = rootScope.querySelectorAll(
-      '[role="gridcell"], [role="listitem"], [aria-label], video'
-    );
+    function isIgnoredNode(el) {
+      return Boolean(
+        !el ||
+        el.closest('#hm-call-overlay') ||
+        el.closest('#hm-top-dots-btn') ||
+        el.closest('#hm-mini-bar') ||
+        el.closest('[role="navigation"]') ||
+        el.closest('[role="banner"]') ||
+        el.closest('[aria-label="Chats" i]') ||
+        el.closest('[aria-label*="Conversation list" i]') ||
+        el.closest('[aria-label*="Thread list" i]') ||
+        el.querySelector('a[href*="/t/"], a[href*="/messages/t/"]')
+      );
+    }
 
-    candidates.forEach((node) => {
-      if (
-        node.closest('#hm-call-overlay') ||
-        node.closest('#hm-top-dots-btn') ||
-        node.closest('#hm-mini-bar') ||
-        node.closest('[role="navigation"]')
-      ) {
-        return;
-      }
-      if (node.closest('button, [role="button"]') && !node.matches('[role="gridcell"], [role="listitem"]')) {
-        return;
-      }
-
-      const tile =
-        node.tagName === 'VIDEO'
-          ? (node.closest('[role="gridcell"], [role="listitem"]') ||
-             node.closest('div[aria-label]') ||
-             node.parentElement)
-          : node;
-      if (!tile) return;
+    function processCandidateTile(tile, isExplicitTile) {
+      if (isIgnoredNode(tile)) return;
 
       const rect = tile.getBoundingClientRect();
-      if (rect.width < 40 || rect.height < 40) return;
+      if (rect.width < 20 || rect.height < 20) return;
 
-      const isExplicitTile = tile.matches('[role="gridcell"], [role="listitem"]');
-      if (!isExplicitTile) {
+      if (isExplicitTile) {
+        if (tile.querySelector('[role="gridcell"], [role="listitem"]')) return;
+      } else {
+        if (tile.querySelector('[role="gridcell"], [role="listitem"]')) return;
         if (tile.querySelectorAll('video').length > 1) return;
-        const distinctImgsInTile = new Set();
-        tile.querySelectorAll('img').forEach((im) => {
-          const src = getHighestResImgUrl(im);
-          if (src && (im.naturalWidth === 0 || im.naturalWidth >= 28)) {
-            distinctImgsInTile.add(getAvatarKey(src));
-          }
-        });
-        if (distinctImgsInTile.size > 1) return;
       }
 
       if (processedTiles.some((pt) => pt.contains(tile) || tile.contains(pt))) {
         return;
       }
 
-      const rawLabel = (tile.getAttribute('aria-label') || '').trim();
-      const textName = (tile.innerText || '').split('\n')[0].trim();
-      let name = rawLabel || textName;
-
-      if (!name || name.length > 60 || isGenericName(normalizeName(name))) {
-        const altImg = tile.querySelector('img[alt]');
-        if (altImg && altImg.alt) name = altImg.alt.trim();
-      }
-
+      const name = extractNameFromTile(tile);
+      const cleanName = normalizeName(name);
       const lower = (name || '').toLowerCase();
+
       if (
         (lower.includes('mute') && lower.includes('microphone')) ||
-        lower.includes('camera') ||
-        lower.includes('leave') ||
+        lower.includes('turn on camera') ||
+        lower.includes('turn off camera') ||
+        lower.includes('leave call') ||
         lower.includes('end call') ||
         lower.includes('share screen') ||
         lower.includes('settings') ||
         lower.includes('add people') ||
-        lower.includes('chat') ||
-        lower.includes('conversation') ||
+        lower.includes('invite people') ||
+        lower.includes('copy link') ||
         lower.includes('connecting') ||
-        lower.includes('are you speaking')
+        lower.includes('are you speaking') ||
+        lower.includes('active now')
       ) {
         return;
       }
 
       const imgUrl = getBestTileImage(tile);
       const vidInfo = getActiveVideoFromTile(tile);
-      const hasRealMedia = Boolean(imgUrl || vidInfo.stream || (tile.querySelector('video') && !isGenericName(normalizeName(name))));
-      if (!hasRealMedia) return;
+      const hasValidName = !isGenericName(cleanName);
+      const hasRealMedia = Boolean(imgUrl || vidInfo.stream || tile.querySelector('video'));
+
+      if (isExplicitTile) {
+        // Explicit call tile/listitem: include every valid caller even without avatar image loaded
+        if (!hasValidName && !hasRealMedia) return;
+      } else {
+        if (!hasRealMedia) return;
+      }
 
       processedTiles.push(tile);
 
+      const tileFullText = ((tile.getAttribute('aria-label') || '') + ' ' + (tile.innerText || '')).toLowerCase();
       const isMuted =
+        tileFullText.includes('is muted') ||
         lower.includes('muted') ||
         Boolean(tile.querySelector('[aria-label*="muted" i], [data-icon="mic-off"]'));
       const isSpeaking =
-        lower.includes('speaking') ||
-        lower.includes('talking');
+        tileFullText.includes('speaking') ||
+        tileFullText.includes('talking');
 
       addParticipant(name, imgUrl, isMuted, isSpeaking, tile, vidInfo.stream, vidInfo.mirrored);
+    }
+
+    // Pass 1: Scan explicit tiles inside callRoot AND any sibling call drawer/portal (e.g. People panel)
+    const explicitScope = document.body;
+    explicitScope.querySelectorAll('[role="gridcell"], [role="listitem"]').forEach((node) => {
+      // Only include listitems outside callRoot if they look like call participants (not chat messages/threads)
+      if (!callRoot.contains(node)) {
+        const inPeopleDrawer = Boolean(
+          node.closest('[role="dialog"]') ||
+          node.closest('[role="complementary"]') ||
+          node.closest('[aria-label*="People" i]') ||
+          node.closest('[aria-label*="Participants" i]')
+        );
+        if (!inPeopleDrawer && !location.pathname.toLowerCase().includes('/groupcall') && !location.pathname.toLowerCase().includes('/call')) {
+          return;
+        }
+      }
+      processCandidateTile(node, true);
+    });
+
+    // Pass 2: Any <video> tiles inside callRoot
+    callRoot.querySelectorAll('video').forEach((v) => {
+      if (isIgnoredNode(v)) return;
+      const tile = v.closest('[role="gridcell"], [role="listitem"]') || v.closest('div[aria-label]') || v.parentElement;
+      if (tile) processCandidateTile(tile, false);
+    });
+
+    // Pass 3: Fallback leaf [aria-label] tiles inside callRoot
+    callRoot.querySelectorAll('[aria-label]').forEach((node) => {
+      if (isIgnoredNode(node)) return;
+      if (node.closest('button, [role="button"]')) return;
+      if (node.querySelectorAll('[aria-label]').length > 3) return;
+      processCandidateTile(node, false);
     });
 
     if (participants.length === 0) {
-      rootScope.querySelectorAll('img').forEach((im) => {
-        if (
-          im.closest('#hm-call-overlay') ||
-          im.closest('#hm-top-dots-btn') ||
-          im.closest('#hm-mini-bar') ||
-          im.closest('[role="navigation"]')
-        ) return;
+      callRoot.querySelectorAll('img').forEach((im) => {
+        if (isIgnoredNode(im)) return;
         const src = getHighestResImgUrl(im);
         if (!src) return;
         if (im.naturalWidth > 0 && im.naturalWidth < 40) return;
@@ -1725,7 +2031,7 @@
     tile.innerHTML = `
       <video class="hm-tile-video" autoplay playsinline muted></video>
       <div class="hm-tile-bg">
-        <img class="hm-tile-bg-img" alt="" decoding="sync" loading="eager">
+        <img class="hm-tile-bg-img" alt="" decoding="async" loading="eager">
       </div>
       <div class="hm-tile-scrim"></div>
       <div class="hm-video-badge">LIVE</div>
@@ -1734,7 +2040,7 @@
         <div class="hm-avatar-box">
           <div class="hm-avatar-wrap">
             <div class="hm-avatar-circle">
-              <img class="hm-avatar-img" alt="" decoding="sync" loading="eager">
+              <img class="hm-avatar-img" alt="" decoding="async" loading="eager">
               <span class="hm-avatar-initial"></span>
             </div>
           </div>
@@ -1797,7 +2103,6 @@
 
     // Update 8K high-quality avatar & background
     const urlInfo = buildHighResUrlInfo(p.avatar);
-    const bgWrap = tile.querySelector('.hm-tile-bg');
     const bgImg = tile.querySelector('.hm-tile-bg-img');
     const avImg = tile.querySelector('.hm-avatar-img');
     const avInit = tile.querySelector('.hm-avatar-initial');
@@ -1810,13 +2115,11 @@
       if (tile.dataset.avatarRaw !== urlInfo.fallback) {
         tile.dataset.avatarRaw = urlInfo.fallback;
 
-        if (bgWrap) bgWrap.style.backgroundImage = `url("${urlInfo.primary.replace(/"/g, '%22')}")`;
         if (bgImg) {
           bgImg.style.display = 'block';
           bgImg.onerror = () => {
             if (urlInfo.fallback && bgImg.src !== urlInfo.fallback) {
               bgImg.src = urlInfo.fallback;
-              if (bgWrap) bgWrap.style.backgroundImage = `url("${urlInfo.fallback.replace(/"/g, '%22')}")`;
             } else {
               bgImg.style.display = 'none';
             }
@@ -1841,7 +2144,6 @@
       }
     } else {
       tile.dataset.avatarRaw = '';
-      if (bgWrap) bgWrap.style.backgroundImage = 'none';
       if (bgImg) bgImg.style.display = 'none';
       if (avImg) avImg.style.display = 'none';
       if (avInit) avInit.style.display = 'block';
@@ -1849,17 +2151,29 @@
   }
 
   function renderGrid() {
+    const groupName = detectGroupName();
     const list = collectCallParticipants();
     const total = list.length;
 
     const miniText = document.getElementById('hm-mini-text');
     if (miniText) {
-      miniText.textContent = total > 0 ? `Call Active (${total})` : 'Call Active';
+      miniText.textContent = total > 0 ? `${groupName} (${total})` : groupName;
     }
 
     if (!overlayActive) return;
     const grid = document.getElementById('hm-grid');
     if (!grid) return;
+
+    const headerTitle = document.getElementById('hm-header-title');
+    const headerSub = document.getElementById('hm-header-sub');
+    if (headerTitle && headerTitle.textContent !== groupName) {
+      headerTitle.textContent = groupName;
+      headerTitle.title = groupName;
+    }
+    if (headerSub) {
+      const subTxt = total > 0 ? `${total} active in call` : 'Waiting for members...';
+      if (headerSub.textContent !== subTxt) headerSub.textContent = subTxt;
+    }
 
     const sig = JSON.stringify(
       list.map((p) => [
@@ -1874,11 +2188,6 @@
     );
     if (sig === lastRenderSignature) return;
     lastRenderSignature = sig;
-
-    const headerTitle = document.getElementById('hm-header-title');
-    const headerSub = document.getElementById('hm-header-sub');
-    if (headerTitle) headerTitle.textContent = 'Group Call Members';
-    if (headerSub) headerSub.textContent = total > 0 ? `${total} active in call` : 'Waiting for members...';
 
     const existingEmpty = document.getElementById('hm-empty-state');
     if (total === 0) {
@@ -1949,6 +2258,8 @@
 
     if (show) {
       lastRenderSignature = '';
+      detectGroupName();
+      ensureMessengerParticipantsVisible();
       ensureMediaPlaying();
       startAudioKeepAlive();
       activateMediaSession();
@@ -1964,6 +2275,7 @@
     injectStyles();
     createOverlayElements();
     installBackgroundCallGuard();
+    detectGroupName();
     harvestAvatars();
 
     const inCall = isInCall();
@@ -1980,6 +2292,7 @@
         miniBar.style.display = 'flex';
       }
     } else {
+      autoOpenedPeopleDrawer = false;
       if (minimizedMode) {
         minimizedMode = false;
         if (miniBar) miniBar.style.display = 'none';
